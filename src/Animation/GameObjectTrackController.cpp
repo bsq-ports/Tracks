@@ -145,7 +145,7 @@ void GameObjectTrackController::UpdateData(bool force) {
 
     TRACKS_LIST_OPERATE_MULTIPLE(localRotation, localRotations, *);
     TRACKS_LIST_OPERATE_MULTIPLE(rotation, rotations, *);
-    TRACKS_LIST_OPERATE_MULTIPLE(scale, scales, *);
+    scale = Animation::multiplyVector3s(scales);
     TRACKS_LIST_OPERATE_MULTIPLE(position, positions, +);
     TRACKS_LIST_OPERATE_MULTIPLE(localPosition, localPositions, +);
   }
