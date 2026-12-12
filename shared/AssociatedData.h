@@ -37,7 +37,7 @@ public:
   BeatmapAssociatedData() {
     tracks_holder = std::make_shared<TracksHolderW>();
     base_provider_context = std::make_shared<BaseProviderContextW>();
-    coroutine_manager = std::make_shared<CoroutineManagerW>();
+    coroutineManagers = std::make_shared<CoroutineManagers>();
     v2 = false;
   }
   ~BeatmapAssociatedData() = default;
@@ -129,8 +129,9 @@ public:
     return base_provider_context;
   }
 
-  std::shared_ptr<CoroutineManagerW> GetCoroutineManager() const {
-    return coroutine_manager;
+  std::shared_ptr<CoroutineManagerW> GetCoroutineManager(EventType type) const {
+    auto& queue = type == EventType::animateTrack ? coroutineManagers->animateTrack : coroutineManagers->assignPathAnimation;
+    return {coroutineManagers, &queue};
   }
 
   std::shared_ptr<TracksHolderW> GetTracksHolder() const {
@@ -140,7 +141,12 @@ public:
 private:
   std::shared_ptr<TracksHolderW> tracks_holder;
   std::shared_ptr<BaseProviderContextW> base_provider_context;
-  std::shared_ptr<CoroutineManagerW> coroutine_manager;
+  // Keep one shared pointer in the public beatmap layout, with the original queue first.
+  struct CoroutineManagers {
+    CoroutineManagerW assignPathAnimation;
+    CoroutineManagerW animateTrack;
+  };
+  std::shared_ptr<CoroutineManagers> coroutineManagers;
 };
 
 struct BeatmapObjectAssociatedData {

@@ -1,67 +1,64 @@
-#include "AssociatedData.h"
-#include "THooks.h"
-#include "beatsaber-hook/shared/utils/hooking.hpp"
 #include "Animation/Events.h"
-
+#include "Animation/GameObjectTrackController.hpp"
+#include "AssociatedData.h"
+#include "StaticHolders.hpp"
+#include "THooks.h"
 #include "GlobalNamespace/BeatmapCallbacksController.hpp"
 #include "GlobalNamespace/BeatmapCallbacksUpdater.hpp"
 #include "GlobalNamespace/BpmController.hpp"
-#include "custom-types/shared/coroutine.hpp"
 #include "UnityEngine/Resources.hpp"
-#include "StaticHolders.hpp"
-
-#include "Animation/GameObjectTrackController.hpp"
+#include "UnityEngine/WaitForEndOfFrame.hpp"
+#include "beatsaber-hook/shared/utils/hooking.hpp"
+#include "custom-types/shared/coroutine.hpp"
 
 using namespace GlobalNamespace;
 
-// MAKE_HOOK_MATCH(BeatmapObjectCallbackController_LateUpdate, &BeatmapObjectCallbackController::LateUpdate, void,
-// BeatmapObjectCallbackController *self) {
-//     Events::UpdateCoroutines(self);
-//     BeatmapObjectCallbackController_LateUpdate(self);
-// }
+SafePtr<BpmController> TracksStatic::bpmController;
 
-#pragma clang diagnostic push
-#pragma ide diagnostic ignored "EndlessLoop"
-custom_types::Helpers::Coroutine updateCoroutines(BeatmapCallbacksController* self) {
+namespace {
+// move path animations
+custom_types::Helpers::Coroutine updatePathAnimations(SafePtr<BeatmapCallbacksController> controller) {
   IL2CPP_CATCH_HANDLER(while (true) {
-    Events::UpdateCoroutines(self);
+    Events::UpdateCoroutines(controller.ptr());
     co_yield nullptr;
   })
 }
-#pragma clang diagnostic pop
 
-BeatmapCallbacksController* controller;
-SafePtr<BpmController> TracksStatic::bpmController;
+// move animation events at end of frame
+custom_types::Helpers::Coroutine updateAnimateTracks(SafePtr<BeatmapCallbacksController> controller) {
+  SafePtr<UnityEngine::WaitForEndOfFrame> endOfFrame(UnityEngine::WaitForEndOfFrame::New_ctor());
+  IL2CPP_CATCH_HANDLER(while (true) {
+    co_yield reinterpret_cast<custom_types::Helpers::enumeratorT>(endOfFrame.ptr());
+    Events::UpdateAnimateTrackCoroutines(controller.ptr());
+  })
+}
+} // namespace
 
 MAKE_HOOK_MATCH(BeatmapObjectCallbackController_Start, &BeatmapCallbacksController::ManualUpdate, void,
                 BeatmapCallbacksController* self, float songTime) {
   BeatmapObjectCallbackController_Start(self, songTime);
-  if (controller != self) {
-    controller = self;
+  TracksStatic::bpmController = self;
 
-    if (auto customBeatmap = il2cpp_utils::try_cast<CustomJSONData::CustomBeatmapData>(self->_beatmapData)) {
-      if (customBeatmap.value()->customData) {
-        auto& tracksBeatmapAD = TracksAD::getBeatmapAD(customBeatmap.value()->customData);
-        Tracks::GameObjectTrackController::LeftHanded = tracksBeatmapAD.leftHanded;
-      }
+  auto beatmap = il2cpp_utils::try_cast<CustomJSONData::CustomBeatmapData>(self->_beatmapData);
+  if (!beatmap || !beatmap.value()->customData) return;
 
-      UnityEngine::Resources::FindObjectsOfTypeAll<BeatmapCallbacksUpdater*>().get(0)->StartCoroutine(
-          custom_types::Helpers::CoroutineHelper::New(updateCoroutines(self)));
-    }
+  for (auto* updater : UnityEngine::Resources::FindObjectsOfTypeAll<BeatmapCallbacksUpdater*>()) {
+    if (updater->_beatmapCallbacksController != self || !updater->get_isActiveAndEnabled()) continue;
 
-
+    Tracks::GameObjectTrackController::LeftHanded = TracksAD::getBeatmapAD(beatmap.value()->customData).leftHanded;
+    using custom_types::Helpers::CoroutineHelper;
+    updater->StartCoroutine(CoroutineHelper::New(updateAnimateTracks(self)));
+    updater->StartCoroutine(CoroutineHelper::New(updatePathAnimations(self)));
+    return;
   }
 }
 
-MAKE_HOOK_FIND_INSTANCE(BpmController_ctor, classof(BpmController*), ".ctor", void, BpmController* self,
-                        BpmController::InitData* initData, BeatmapCallbacksController* beatmapCallbacksController) {
-  BpmController_ctor(self, initData, beatmapCallbacksController);
-  TracksStatic::bpmController = self;
-}
+
+
+
 
 void InstallBeatmapObjectCallbackControllerHooks() {
   auto logger = Paper::ConstLoggerContext("Tracks | InstallBeatmapObjectCallbackControllerHooks");
   INSTALL_HOOK(logger, BeatmapObjectCallbackController_Start);
-  INSTALL_HOOK(logger, BpmController_ctor);
 }
 TInstallHooks(InstallBeatmapObjectCallbackControllerHooks)
