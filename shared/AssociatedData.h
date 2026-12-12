@@ -129,7 +129,7 @@ public:
     return base_provider_context;
   }
 
-  std::shared_ptr<CoroutineManagerW> GetCoroutineManager(EventType type = EventType::assignPathAnimation) const {
+  std::shared_ptr<CoroutineManagerW> GetCoroutineManager(EventType type) const {
     auto& queue = type == EventType::animateTrack ? coroutineManagers->animateTrack : coroutineManagers->assignPathAnimation;
     return {coroutineManagers, &queue};
   }
