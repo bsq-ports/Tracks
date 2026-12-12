@@ -16,10 +16,14 @@ using namespace GlobalNamespace;
 SafePtr<BpmController> TracksStatic::bpmController;
 
 namespace {
-BeatmapCallbacksController* activeController = nullptr;
+SafePtr<BeatmapCallbacksController> activeController;
+
+bool isActive(BeatmapCallbacksController* controller) {
+  return activeController && activeController.ptr() == controller;
+}
 
 custom_types::Helpers::Coroutine updatePathAnimations(SafePtr<BeatmapCallbacksController> controller) {
-  IL2CPP_CATCH_HANDLER(while (activeController == controller.ptr()) {
+  IL2CPP_CATCH_HANDLER(while (isActive(controller.ptr())) {
     Events::UpdateCoroutines(controller.ptr());
     co_yield nullptr;
   })
@@ -29,7 +33,7 @@ custom_types::Helpers::Coroutine updateAnimateTracks(SafePtr<BeatmapCallbacksCon
   SafePtr<UnityEngine::WaitForEndOfFrame> endOfFrame(UnityEngine::WaitForEndOfFrame::New_ctor());
   IL2CPP_CATCH_HANDLER(while (true) {
     co_yield reinterpret_cast<custom_types::Helpers::enumeratorT>(endOfFrame.ptr());
-    if (activeController != controller.ptr()) co_return;
+    if (!isActive(controller.ptr())) co_return;
     Events::UpdateAnimateTrackCoroutines(controller.ptr());
   })
 }
@@ -38,7 +42,7 @@ custom_types::Helpers::Coroutine updateAnimateTracks(SafePtr<BeatmapCallbacksCon
 MAKE_HOOK_MATCH(BeatmapObjectCallbackController_Start, &BeatmapCallbacksController::ManualUpdate, void,
                 BeatmapCallbacksController* self, float songTime) {
   BeatmapObjectCallbackController_Start(self, songTime);
-  if (activeController == self) return;
+  if (isActive(self)) return;
 
   auto beatmap = il2cpp_utils::try_cast<CustomJSONData::CustomBeatmapData>(self->_beatmapData);
   if (!beatmap || !beatmap.value()->customData) return;
@@ -49,10 +53,10 @@ MAKE_HOOK_MATCH(BeatmapObjectCallbackController_Start, &BeatmapCallbacksControll
     Tracks::GameObjectTrackController::LeftHanded = TracksAD::getBeatmapAD(beatmap.value()->customData).leftHanded;
     activeController = self;
     using custom_types::Helpers::CoroutineHelper;
-    auto* endOfFrame = updater->StartCoroutine(CoroutineHelper::New(updateAnimateTracks(self)));
-    if (!endOfFrame || !updater->StartCoroutine(CoroutineHelper::New(updatePathAnimations(self)))) {
+    auto* endOfFrame = updater->StartCoroutine(CoroutineHelper::New(updateAnimateTracks(activeController)));
+    if (!endOfFrame || !updater->StartCoroutine(CoroutineHelper::New(updatePathAnimations(activeController)))) {
       if (endOfFrame) updater->StopCoroutine(endOfFrame);
-      activeController = nullptr;
+      activeController.clear();
     }
     return;
   }
@@ -60,7 +64,7 @@ MAKE_HOOK_MATCH(BeatmapObjectCallbackController_Start, &BeatmapCallbacksControll
 
 MAKE_HOOK_MATCH(BeatmapCallbacksController_Dispose, &BeatmapCallbacksController::Dispose, void,
                 BeatmapCallbacksController* self) {
-  if (activeController == self) activeController = nullptr;
+  if (isActive(self)) activeController.clear();
   BeatmapCallbacksController_Dispose(self);
 }
 
