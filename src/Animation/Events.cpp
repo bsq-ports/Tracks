@@ -33,18 +33,6 @@ using namespace TracksAD;
 BeatmapObjectSpawnController* spawnController;
 // BeatmapObjectSpawnController.cpp
 
-namespace {
-// Keep the new queue in the JSON wrapper's associated data so its lifetime follows
-// the beatmap, without changing the public BeatmapAssociatedData layout.
-constexpr char AnimateTrackQueueKey = 't';
-
-std::shared_ptr<CoroutineManagerW> GetAnimateTrackQueue(CustomJSONData::JSONWrapper* customData) {
-  auto& queue = customData->associatedData[AnimateTrackQueueKey];
-  if (!queue.has_value()) queue = std::make_shared<CoroutineManagerW>();
-  return std::any_cast<std::shared_ptr<CoroutineManagerW>>(queue);
-}
-} // namespace
-
 MAKE_HOOK_MATCH(BeatmapObjectSpawnController_Start, &BeatmapObjectSpawnController::Start, void,
                 BeatmapObjectSpawnController* self) {
   spawnController = self;
@@ -57,7 +45,7 @@ void Events::UpdateCoroutines(BeatmapCallbacksController* callbackController) {
 
   auto& beatmapAD = getBeatmapAD(customBeatmapData->customData);
 
-  auto coroutine = beatmapAD.GetCoroutineManager();
+  auto coroutine = beatmapAD.GetCoroutineManager(EventType::assignPathAnimation);
   auto baseManager = beatmapAD.GetBaseProviderContext();
   auto tracksHolder = beatmapAD.GetTracksHolder();
   baseManager->Update(UnityEngine::Time::get_deltaTime());
@@ -66,12 +54,8 @@ void Events::UpdateCoroutines(BeatmapCallbacksController* callbackController) {
 
 void Events::UpdateAnimateTrackCoroutines(BeatmapCallbacksController* callbackController) {
   auto customBeatmapData = il2cpp_utils::cast<CustomJSONData::CustomBeatmapData>(callbackController->_beatmapData);
-  auto customData = customBeatmapData->customData;
-  auto queue = customData->associatedData.find(AnimateTrackQueueKey);
-  if (queue == customData->associatedData.end()) return;
-
-  auto& beatmapAD = getBeatmapAD(customData);
-  auto const& coroutine = std::any_cast<std::shared_ptr<CoroutineManagerW> const&>(queue->second);
+  auto& beatmapAD = getBeatmapAD(customBeatmapData->customData);
+  auto coroutine = beatmapAD.GetCoroutineManager(EventType::animateTrack);
   // Base providers retain their existing once-per-frame update in UpdateCoroutines.
   coroutine->PollCoroutines(callbackController->_songTime, *beatmapAD.GetBaseProviderContext(),
                             *beatmapAD.GetTracksHolder());
@@ -123,9 +107,7 @@ void CustomEventCallback(BeatmapCallbacksController* callbackController,
 
   // PC advances AnimateTrack at end of frame; AssignPathAnimation yields null.
   // Starting an event still evaluates its first (or zero-duration final) value now.
-  auto coroutineManager = eventAD.type == EventType::animateTrack
-                              ? GetAnimateTrackQueue(customBeatmapData->customData)
-                              : beatmapAD.GetCoroutineManager();
+  auto coroutineManager = beatmapAD.GetCoroutineManager(eventAD.type);
   auto baseManager = beatmapAD.GetBaseProviderContext();
   auto tracksHolder = beatmapAD.GetTracksHolder();
 
