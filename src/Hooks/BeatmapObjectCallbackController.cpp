@@ -23,7 +23,7 @@ bool isActive(BeatmapCallbacksController* controller) {
 }
 
 custom_types::Helpers::Coroutine updatePathAnimations(SafePtr<BeatmapCallbacksController> controller) {
-  IL2CPP_CATCH_HANDLER(while (isActive(controller.ptr())) {
+  IL2CPP_CATCH_HANDLER(while (true) {
     Events::UpdateCoroutines(controller.ptr());
     co_yield nullptr;
   })
@@ -33,7 +33,6 @@ custom_types::Helpers::Coroutine updateAnimateTracks(SafePtr<BeatmapCallbacksCon
   SafePtr<UnityEngine::WaitForEndOfFrame> endOfFrame(UnityEngine::WaitForEndOfFrame::New_ctor());
   IL2CPP_CATCH_HANDLER(while (true) {
     co_yield reinterpret_cast<custom_types::Helpers::enumeratorT>(endOfFrame.ptr());
-    if (!isActive(controller.ptr())) co_return;
     Events::UpdateAnimateTrackCoroutines(controller.ptr());
   })
 }
