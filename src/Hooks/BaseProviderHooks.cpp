@@ -30,6 +30,9 @@
 #include "Animation/PointDefinition.h"
 #include "bindings.h"
 
+#include <array>
+#include <string_view>
+
 using namespace CustomJSONData;
 using namespace GlobalNamespace;
 using namespace UnityEngine;
@@ -75,42 +78,27 @@ MAKE_HOOK_MATCH(GameplayCoreInstaller_InstallBindings, &GlobalNamespace::Gamepla
 
   bool leftHanded = self->_sceneSetupData->playerSpecificSettings->leftHanded;
 
-  auto baseEnvironmentColor0 = colorScheme->environmentColor0;
-  auto baseEnvironmentColor0Boost = colorScheme->environmentColor0Boost;
-  auto baseEnvironmentColor1 = colorScheme->environmentColor1;
-  auto baseEnvironmentColor1Boost = colorScheme->environmentColor1Boost;
-  auto baseEnvironmentColorW = colorScheme->environmentColorW;
-  auto baseEnvironmentColorWBoost = colorScheme->environmentColorWBoost;
-  auto baseNoteColor1 = leftHanded ? colorScheme->saberAColor : colorScheme->saberBColor;
-  auto baseNoteColor0 = leftHanded ? colorScheme->saberBColor : colorScheme->saberAColor;
-  auto baseObstaclesColor = colorScheme->obstaclesColor;
-  auto baseSaberAColor = colorScheme->saberAColor;
-  auto baseSaberBColor = colorScheme->saberBColor;
-  baseProviderContext->SetVector4Value("baseEnvironmentColor0", { baseEnvironmentColor0.r, baseEnvironmentColor0.g,
-                                                                  baseEnvironmentColor0.b, baseEnvironmentColor0.a });
-  baseProviderContext->SetVector4Value("baseEnvironmentColor0Boost",
-                                       { baseEnvironmentColor0Boost.r, baseEnvironmentColor0Boost.g,
-                                         baseEnvironmentColor0Boost.b, baseEnvironmentColor0Boost.a });
-  baseProviderContext->SetVector4Value("baseEnvironmentColor1", { baseEnvironmentColor1.r, baseEnvironmentColor1.g,
-                                                                  baseEnvironmentColor1.b, baseEnvironmentColor1.a });
-  baseProviderContext->SetVector4Value("baseEnvironmentColor1Boost",
-                                       { baseEnvironmentColor1Boost.r, baseEnvironmentColor1Boost.g,
-                                         baseEnvironmentColor1Boost.b, baseEnvironmentColor1Boost.a });
-  baseProviderContext->SetVector4Value("baseEnvironmentColorW", { baseEnvironmentColorW.r, baseEnvironmentColorW.g,
-                                                                  baseEnvironmentColorW.b, baseEnvironmentColorW.a });
-  baseProviderContext->SetVector4Value("baseEnvironmentColorWBoost",
-                                       { baseEnvironmentColorWBoost.r, baseEnvironmentColorWBoost.g,
-                                         baseEnvironmentColorWBoost.b, baseEnvironmentColorWBoost.a });
-  baseProviderContext->SetVector4Value("baseNote0Color",
-                                       { baseNoteColor0.r, baseNoteColor0.g, baseNoteColor0.b, baseNoteColor0.a });
-  baseProviderContext->SetVector4Value("baseNote1Color",
-                                       { baseNoteColor1.r, baseNoteColor1.g, baseNoteColor1.b, baseNoteColor1.a });
-  baseProviderContext->SetVector4Value(
-      "baseObstaclesColor", { baseObstaclesColor.r, baseObstaclesColor.g, baseObstaclesColor.b, baseObstaclesColor.a });
-  baseProviderContext->SetVector4Value("baseSaberAColor",
-                                       { baseSaberAColor.r, baseSaberAColor.g, baseSaberAColor.b, baseSaberAColor.a });
-  baseProviderContext->SetVector4Value("baseSaberBColor",
-                                       { baseSaberBColor.r, baseSaberBColor.g, baseSaberBColor.b, baseSaberBColor.a });
+  auto const color = [](UnityEngine::Color const& c) { return TracksAD::MakeVec4({ c.r, c.g, c.b, c.a }); };
+
+  static constexpr std::array<std::string_view, 11> colorNames = {
+    "baseEnvironmentColor0", "baseEnvironmentColor0Boost", "baseEnvironmentColor1", "baseEnvironmentColor1Boost",
+    "baseEnvironmentColorW", "baseEnvironmentColorWBoost", "baseNote0Color",        "baseNote1Color",
+    "baseObstaclesColor",    "baseSaberAColor",            "baseSaberBColor",
+  };
+  std::array<Tracks::ffi::WrapBaseValue, colorNames.size()> const colorValues = {
+    color(colorScheme->environmentColor0),
+    color(colorScheme->environmentColor0Boost),
+    color(colorScheme->environmentColor1),
+    color(colorScheme->environmentColor1Boost),
+    color(colorScheme->environmentColorW),
+    color(colorScheme->environmentColorWBoost),
+    color(leftHanded ? colorScheme->saberBColor : colorScheme->saberAColor),
+    color(leftHanded ? colorScheme->saberAColor : colorScheme->saberBColor),
+    color(colorScheme->obstaclesColor),
+    color(colorScheme->saberAColor),
+    color(colorScheme->saberBColor),
+  };
+  baseProviderContext->SetBaseValues(colorNames, colorValues);
 }
 
 MAKE_HOOK_MATCH(PlayerTransforms_Update, &GlobalNamespace::PlayerTransforms::Update, void,
@@ -125,59 +113,29 @@ MAKE_HOOK_MATCH(PlayerTransforms_Update, &GlobalNamespace::PlayerTransforms::Upd
 
   auto baseProviderContext = beatmapAD.GetBaseProviderContext();
 
+  auto head = self->_headTransform;
   auto leftHand = tempPlayerVRControllersManager->leftHandVRController->transform;
   auto rightHand = tempPlayerVRControllersManager->rightHandVRController->transform;
 
-  auto baseHeadLocalPosition = self->_headTransform->localPosition;
-  auto baseHeadLocalRotation = self->_headTransform->localRotation;
-  auto baseHeadLocalScale = self->_headTransform->localScale;
-  auto baseHeadPosition = self->_headTransform->position;
-  auto baseHeadRotation = self->_headTransform->rotation;
-  auto baseLeftHandLocalPosition = leftHand->localPosition;
-  auto baseLeftHandLocalRotation = leftHand->localRotation;
-  auto baseLeftHandLocalScale = leftHand->localScale;
-  auto baseLeftHandPosition = leftHand->position;
-  auto baseLeftHandRotation = leftHand->rotation;
-  auto baseRightHandLocalPosition = rightHand->localPosition;
-  auto baseRightHandLocalRotation = rightHand->localRotation;
-  auto baseRightHandLocalScale = rightHand->localScale;
-  auto baseRightHandPosition = rightHand->position;
-  auto baseRightHandRotation = rightHand->rotation;
-
-  baseProviderContext->SetVector3Value("baseHeadLocalPosition",
-                                       { baseHeadLocalPosition.x, baseHeadLocalPosition.y, baseHeadLocalPosition.z });
-  baseProviderContext->SetQuatValue("baseHeadLocalRotation", { baseHeadLocalRotation.x, baseHeadLocalRotation.y,
-                                                               baseHeadLocalRotation.z, baseHeadLocalRotation.w });
-  baseProviderContext->SetVector3Value("baseHeadLocalScale",
-                                       { baseHeadLocalScale.x, baseHeadLocalScale.y, baseHeadLocalScale.z });
-  baseProviderContext->SetVector3Value("baseHeadPosition",
-                                       { baseHeadPosition.x, baseHeadPosition.y, baseHeadPosition.z });
-  baseProviderContext->SetQuatValue("baseHeadRotation",
-                                    { baseHeadRotation.x, baseHeadRotation.y, baseHeadRotation.z, baseHeadRotation.w });
-  baseProviderContext->SetVector3Value(
-      "baseLeftHandLocalPosition",
-      { baseLeftHandLocalPosition.x, baseLeftHandLocalPosition.y, baseLeftHandLocalPosition.z });
-  baseProviderContext->SetQuatValue("baseLeftHandLocalRotation",
-                                    { baseLeftHandLocalRotation.x, baseLeftHandLocalRotation.y,
-                                      baseLeftHandLocalRotation.z, baseLeftHandLocalRotation.w });
-  baseProviderContext->SetVector3Value(
-      "baseLeftHandLocalScale", { baseLeftHandLocalScale.x, baseLeftHandLocalScale.y, baseLeftHandLocalScale.z });
-  baseProviderContext->SetVector3Value("baseLeftHandPosition",
-                                       { baseLeftHandPosition.x, baseLeftHandPosition.y, baseLeftHandPosition.z });
-  baseProviderContext->SetQuatValue("baseLeftHandRotation", { baseLeftHandRotation.x, baseLeftHandRotation.y,
-                                                              baseLeftHandRotation.z, baseLeftHandRotation.w });
-  baseProviderContext->SetVector3Value(
-      "baseRightHandLocalPosition",
-      { baseRightHandLocalPosition.x, baseRightHandLocalPosition.y, baseRightHandLocalPosition.z });
-  baseProviderContext->SetQuatValue("baseRightHandLocalRotation",
-                                    { baseRightHandLocalRotation.x, baseRightHandLocalRotation.y,
-                                      baseRightHandLocalRotation.z, baseRightHandLocalRotation.w });
-  baseProviderContext->SetVector3Value(
-      "baseRightHandLocalScale", { baseRightHandLocalScale.x, baseRightHandLocalScale.y, baseRightHandLocalScale.z });
-  baseProviderContext->SetVector3Value("baseRightHandPosition",
-                                       { baseRightHandPosition.x, baseRightHandPosition.y, baseRightHandPosition.z });
-  baseProviderContext->SetQuatValue("baseRightHandRotation", { baseRightHandRotation.x, baseRightHandRotation.y,
-                                                               baseRightHandRotation.z, baseRightHandRotation.w });
+  static constexpr std::array<std::string_view, 15> names = {
+    "baseHeadLocalPosition",      "baseHeadLocalRotation",      "baseHeadLocalScale",
+    "baseHeadPosition",           "baseHeadRotation",           "baseLeftHandLocalPosition",
+    "baseLeftHandLocalRotation",  "baseLeftHandLocalScale",     "baseLeftHandPosition",
+    "baseLeftHandRotation",       "baseRightHandLocalPosition", "baseRightHandLocalRotation",
+    "baseRightHandLocalScale",    "baseRightHandPosition",      "baseRightHandRotation",
+  };
+  // one FFI call per frame instead of one per value
+  std::array<Tracks::ffi::WrapBaseValue, names.size()> const values = {
+    TracksAD::MakeVec3(head->localPosition),      TracksAD::MakeQuat(head->localRotation),
+    TracksAD::MakeVec3(head->localScale),         TracksAD::MakeVec3(head->position),
+    TracksAD::MakeQuat(head->rotation),           TracksAD::MakeVec3(leftHand->localPosition),
+    TracksAD::MakeQuat(leftHand->localRotation),  TracksAD::MakeVec3(leftHand->localScale),
+    TracksAD::MakeVec3(leftHand->position),       TracksAD::MakeQuat(leftHand->rotation),
+    TracksAD::MakeVec3(rightHand->localPosition), TracksAD::MakeQuat(rightHand->localRotation),
+    TracksAD::MakeVec3(rightHand->localScale),    TracksAD::MakeVec3(rightHand->position),
+    TracksAD::MakeQuat(rightHand->rotation),
+  };
+  baseProviderContext->SetBaseValues(names, values);
 }
 
 MAKE_HOOK_MATCH(ScoreController_Start, &GlobalNamespace::ScoreController::Start, void,
@@ -191,10 +149,19 @@ MAKE_HOOK_MATCH(ScoreController_Start, &GlobalNamespace::ScoreController::Start,
 
   self->add_scoreDidChangeEvent(custom_types::MakeDelegate<System::Action_2<int, int>*>(std::function<void(int, int)>(
     [self, baseProviderContext](int multipliedScore, int modifiedScore){
-      baseProviderContext->SetFloatValue("baseMultipliedScore", multipliedScore);
-      baseProviderContext->SetFloatValue("baseModifiedScore", modifiedScore);
-      baseProviderContext->SetFloatValue("baseImmediateMaxPossibleMultipliedScore", self->immediateMaxPossibleMultipliedScore);
-      baseProviderContext->SetFloatValue("baseImmediateMaxPossibleModifiedScore", self->immediateMaxPossibleModifiedScore);
+      static constexpr std::array<std::string_view, 4> names = {
+        "baseMultipliedScore",
+        "baseModifiedScore",
+        "baseImmediateMaxPossibleMultipliedScore",
+        "baseImmediateMaxPossibleModifiedScore",
+      };
+      std::array const values = {
+        TracksAD::MakeFloat(multipliedScore),
+        TracksAD::MakeFloat(modifiedScore),
+        TracksAD::MakeFloat(self->immediateMaxPossibleMultipliedScore),
+        TracksAD::MakeFloat(self->immediateMaxPossibleModifiedScore),
+      };
+      baseProviderContext->SetBaseValues(names, values);
     }
   )));
 
@@ -253,12 +220,22 @@ MAKE_HOOK_MATCH(GameSongController_LateUpdate, &GlobalNamespace::GameSongControl
   auto const& beatmapAD = TracksAD::getBeatmapAD(tempCustomBeatmap->customData);
   auto baseProviderContext = beatmapAD.GetBaseProviderContext();
 
-  baseProviderContext->SetFloatValue("baseSongTime", self->_audioTimeSyncController->_songTime);
-
-  if (tempVariableMovementDataProvider) {
-    baseProviderContext->SetFloatValue("baseNoteJumpMovementSpeed", tempVariableMovementDataProvider->noteJumpSpeed);
-    baseProviderContext->SetFloatValue("baseJumpDistance", tempVariableMovementDataProvider->jumpDistance);
+  if (!tempVariableMovementDataProvider) {
+    baseProviderContext->SetFloatValue("baseSongTime", self->_audioTimeSyncController->_songTime);
+    return;
   }
+
+  static constexpr std::array<std::string_view, 3> names = {
+    "baseSongTime",
+    "baseNoteJumpMovementSpeed",
+    "baseJumpDistance",
+  };
+  std::array const values = {
+    TracksAD::MakeFloat(self->_audioTimeSyncController->_songTime),
+    TracksAD::MakeFloat(tempVariableMovementDataProvider->noteJumpSpeed),
+    TracksAD::MakeFloat(tempVariableMovementDataProvider->jumpDistance),
+  };
+  baseProviderContext->SetBaseValues(names, values);
 }
 
 MAKE_HOOK_MATCH(BeatmapObjectSpawnController_Start2, &GlobalNamespace::BeatmapObjectSpawnController::Start, void,

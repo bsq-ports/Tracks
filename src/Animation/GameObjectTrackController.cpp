@@ -3,6 +3,8 @@
 #include "Animation/Animation.h"
 #include "TLogger.h"
 
+#include <functional>
+
 #include "sombrero/shared/Vector3Utils.hpp"
 #include "sombrero/shared/QuaternionUtils.hpp"
 
@@ -98,57 +100,41 @@ void GameObjectTrackController::UpdateData(bool force) {
     return;
   }
 
-  // TEMPORARY Update tracks-rs to store lastCheckedTime per-track rather than per-property
-  for (auto track : tracks) {
-    auto property = track.GetPropertyNamed(PropertyNames::Rotation);
-    if (property.hasUpdated(property.GetValue(), lastCheckedTime)) {force = true; break;}
-    property = track.GetPropertyNamed(PropertyNames::LocalRotation);
-    if (property.hasUpdated(property.GetValue(), lastCheckedTime)) {force = true; break;}
-    property = track.GetPropertyNamed(PropertyNames::Position);
-    if (property.hasUpdated(property.GetValue(), lastCheckedTime)) {force = true; break;}
-    property = track.GetPropertyNamed(PropertyNames::LocalPosition);
-    if (property.hasUpdated(property.GetValue(), lastCheckedTime)) {force = true; break;}
-    property = track.GetPropertyNamed(PropertyNames::Scale);
-    if (property.hasUpdated(property.GetValue(), lastCheckedTime)) {force = true; break;}
-  }
-
-  if (force) {
-    lastCheckedTime = TimeUnit();
-  }
-
-  std::optional<NEVector::Quaternion> rotation;
-  std::optional<NEVector::Quaternion> localRotation;
-  std::optional<NEVector::Vector3> position;
-  std::optional<NEVector::Vector3> localPosition;
-  std::optional<NEVector::Vector3> scale;
-
-  if (tracks.size() == 1) {
-    auto track = tracks.front();
-    CRASH_UNLESS(track);
-    CRASH_UNLESS(track.getTrackPtr());
-
-    // after
-    rotation = track.GetPropertyNamed(PropertyNames::Rotation).GetQuat(lastCheckedTime);
-    localRotation = track.GetPropertyNamed(PropertyNames::LocalRotation).GetQuat(lastCheckedTime);
-    position = track.GetPropertyNamed(PropertyNames::Position).GetVec3(lastCheckedTime);
-    localPosition = track.GetPropertyNamed(PropertyNames::LocalPosition).GetVec3(lastCheckedTime);
-    scale = track.GetPropertyNamed(PropertyNames::Scale).GetVec3(lastCheckedTime);
-
+  // If any transform property changed, reapply all of them: local values take precedence over world values,
+  // so applying only the changed ones could let e.g. `position` override an unchanged `localPosition`.
+  // Only timestamps are needed for this check.
+  if (!force && lastCheckedTime != TimeUnit()) {
+    for (auto const& track : tracks) {
+      PropertiesMapW const map = track.GetPropertiesMapW();
+      auto const properties = { &map.rotation, &map.localRotation, &map.position, &map.localPosition, &map.scale };
+      for (auto const* property : properties) {
+        if (*property && (*property)->GetTime() >= lastCheckedTime) {
+          force = true;
+          break;
+        }
+      }
+      if (force) break;
+    }
   } else {
-
-    // now
-    auto localRotations = Animation::getPropertiesQuat(tracks, PropertyNames::LocalRotation, lastCheckedTime);
-    auto rotations = Animation::getPropertiesQuat(tracks, PropertyNames::Rotation, lastCheckedTime);
-    auto positions = Animation::getPropertiesVec3(tracks, PropertyNames::Position, lastCheckedTime);
-    auto localPositions = Animation::getPropertiesVec3(tracks, PropertyNames::LocalPosition, lastCheckedTime);
-    auto scales = Animation::getPropertiesVec3(tracks, PropertyNames::Scale, lastCheckedTime);
-
-    TRACKS_LIST_OPERATE_MULTIPLE(localRotation, localRotations, *);
-    TRACKS_LIST_OPERATE_MULTIPLE(rotation, rotations, *);
-    scale = Animation::multiplyVector3s(scales);
-    TRACKS_LIST_OPERATE_MULTIPLE(position, positions, +);
-    TRACKS_LIST_OPERATE_MULTIPLE(localPosition, localPositions, +);
+    force = true;
   }
+
+  if (!force) {
+    lastCheckedTime = Animation::getCurrentTime();
+    return;
+  }
+
+  // Something changed: fetch every track's values in a single FFI call.
+  auto const trackValues = TrackW::GetPropertiesValuesW(tracks);
+  auto const add = std::plus<>();
+  auto const mul = std::multiplies<>();
+  using Animation::Combine;
+
+  std::optional<NEVector::Quaternion> rotation = Combine(trackValues, &PropertiesValuesW::rotation, mul);
+  std::optional<NEVector::Quaternion> localRotation = Combine(trackValues, &PropertiesValuesW::localRotation, mul);
+  std::optional<NEVector::Vector3> position = Combine(trackValues, &PropertiesValuesW::position, add);
+  std::optional<NEVector::Vector3> localPosition = Combine(trackValues, &PropertiesValuesW::localPosition, add);
+  std::optional<NEVector::Vector3> scale = Combine(trackValues, &PropertiesValuesW::scale, mul);
 
   if (GameObjectTrackController::LeftHanded) {
     localPosition = Animation::MirrorVectorNullable(localPosition);
