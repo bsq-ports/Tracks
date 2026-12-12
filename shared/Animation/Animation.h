@@ -2,6 +2,7 @@
 #include "PointDefinition.h"
 #include "Easings.h"
 #include "Track.h"
+#include "../simd_util.hpp"
 
 #include <functional>
 #include <optional>
@@ -72,27 +73,16 @@ std::optional<PointDefinitionW> ParsePointData(TracksAD::BeatmapAssociatedData& 
 
 #pragma region track_utils
 
-[[nodiscard]] static constexpr std::optional<NEVector::Vector3>
+[[nodiscard]] constexpr static std::optional<NEVector::Vector3>
 MirrorVectorNullable(std::optional<NEVector::Vector3> const& vector) {
-  if (!vector) {
-    return vector;
-  }
-
-  auto modifiedVector = *vector;
-  modifiedVector.x *= -1;
-
-  return modifiedVector;
+  if (!vector) return vector;
+  return NEVector::Vector3(-vector->x, vector->y, vector->z);
 }
 
 [[nodiscard]] constexpr static std::optional<NEVector::Quaternion>
 MirrorQuaternionNullable(std::optional<NEVector::Quaternion> const& quaternion) {
-  if (!quaternion) {
-    return quaternion;
-  }
-
-  auto modifiedVector = *quaternion;
-
-  return NEVector::Quaternion(modifiedVector.x, modifiedVector.y * -1, modifiedVector.z * -1, modifiedVector.w);
+  if (!quaternion) return quaternion;
+  return NEVector::Quaternion(quaternion->x, -quaternion->y, -quaternion->z, quaternion->w);
 }
 #pragma region property_utils
 
@@ -193,12 +183,11 @@ GENERATE_PROPERTY_GETTERS(float, Float)
  * @brief Folds `values[i].*member` with `op`, skipping empty ones. Nullopt if all are empty.
  *
  * Used with the batched `TrackW::GetPropertiesValuesW` / `GetPathPropertiesValuesW`, e.g.
- * `Combine(values, &PropertiesValuesW::position, std::plus())`
+ * `Combine(values, &PropertiesValuesW::position, std::plus<>())`
  */
 template <std::ranges::input_range Range, typename Values, typename T, typename Op>
 [[nodiscard]] constexpr std::optional<T> Combine(Range const& values, std::optional<T> Values::* member, Op op) {
   std::optional<T> result;
-  //  TODO: Vectorize this with NEON
   for (auto const& value : values) {
     auto const& field = value.*member;
     if (!field) continue;
@@ -222,11 +211,11 @@ template <std::ranges::input_range Range, typename Values, typename T, typename 
 // Macro to generate multiplication functions for spans
 #define GENERATE_MUL_FUNCTIONS(Type, TypeName)                                                                         \
   [[nodiscard]]                                                                                                        \
-  constexpr static std::optional<Type> multiply##TypeName##s(std::span<Type const> values) {                           \
+  inline static std::optional<Type> multiply##TypeName##s(std::span<Type const> values) {                              \
     if (values.empty()) return std::nullopt;                                                                           \
     Type result = values[0];                                                                                           \
     for (size_t i = 1; i < values.size(); ++i) {                                                                       \
-      result = result * values[i];                                                                                     \
+      result = TracksAD::simd::Multiplies()(result, values[i]);                                                        \
     }                                                                                                                  \
     return result;                                                                                                     \
   }

@@ -1,9 +1,9 @@
+#include <functional>
 #include "Animation/GameObjectTrackController.hpp"
 
 #include "Animation/Animation.h"
 #include "TLogger.h"
 
-#include <functional>
 
 #include "sombrero/shared/Vector3Utils.hpp"
 #include "sombrero/shared/QuaternionUtils.hpp"
@@ -127,7 +127,7 @@ void GameObjectTrackController::UpdateData(bool force) {
   // Something changed: fetch every track's values in a single FFI call.
   auto const trackValues = TrackW::GetPropertiesValuesW(tracks);
   auto const add = std::plus<>();
-  auto const mul = std::multiplies<>();
+  auto const mul = TracksAD::simd::Multiplies();
   using Animation::Combine;
 
   std::optional<NEVector::Quaternion> rotation = Combine(trackValues, &PropertiesValuesW::rotation, mul);
