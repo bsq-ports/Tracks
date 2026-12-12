@@ -11,17 +11,15 @@
 #include "beatsaber-hook/shared/utils/hooking.hpp"
 #include "custom-types/shared/coroutine.hpp"
 
-#include <unordered_set>
-
 using namespace GlobalNamespace;
 
 SafePtr<BpmController> TracksStatic::bpmController;
 
 namespace {
-std::unordered_set<BeatmapCallbacksController*> activeControllers;
+BeatmapCallbacksController* activeController = nullptr;
 
 custom_types::Helpers::Coroutine updatePathAnimations(SafePtr<BeatmapCallbacksController> controller) {
-  IL2CPP_CATCH_HANDLER(while (activeControllers.contains(controller.ptr())) {
+  IL2CPP_CATCH_HANDLER(while (activeController == controller.ptr()) {
     Events::UpdateCoroutines(controller.ptr());
     co_yield nullptr;
   })
@@ -31,7 +29,7 @@ custom_types::Helpers::Coroutine updateAnimateTracks(SafePtr<BeatmapCallbacksCon
   SafePtr<UnityEngine::WaitForEndOfFrame> endOfFrame(UnityEngine::WaitForEndOfFrame::New_ctor());
   IL2CPP_CATCH_HANDLER(while (true) {
     co_yield reinterpret_cast<custom_types::Helpers::enumeratorT>(endOfFrame.ptr());
-    if (!activeControllers.contains(controller.ptr())) co_return;
+    if (activeController != controller.ptr()) co_return;
     Events::UpdateAnimateTrackCoroutines(controller.ptr());
   })
 }
@@ -40,7 +38,7 @@ custom_types::Helpers::Coroutine updateAnimateTracks(SafePtr<BeatmapCallbacksCon
 MAKE_HOOK_MATCH(BeatmapObjectCallbackController_Start, &BeatmapCallbacksController::ManualUpdate, void,
                 BeatmapCallbacksController* self, float songTime) {
   BeatmapObjectCallbackController_Start(self, songTime);
-  if (activeControllers.contains(self)) return;
+  if (activeController == self) return;
 
   auto beatmap = il2cpp_utils::try_cast<CustomJSONData::CustomBeatmapData>(self->_beatmapData);
   if (!beatmap || !beatmap.value()->customData) return;
@@ -49,12 +47,12 @@ MAKE_HOOK_MATCH(BeatmapObjectCallbackController_Start, &BeatmapCallbacksControll
     if (updater->_beatmapCallbacksController != self || !updater->get_isActiveAndEnabled()) continue;
 
     Tracks::GameObjectTrackController::LeftHanded = TracksAD::getBeatmapAD(beatmap.value()->customData).leftHanded;
-    activeControllers.insert(self);
+    activeController = self;
     using custom_types::Helpers::CoroutineHelper;
     auto* endOfFrame = updater->StartCoroutine(CoroutineHelper::New(updateAnimateTracks(self)));
     if (!endOfFrame || !updater->StartCoroutine(CoroutineHelper::New(updatePathAnimations(self)))) {
       if (endOfFrame) updater->StopCoroutine(endOfFrame);
-      activeControllers.erase(self);
+      activeController = nullptr;
     }
     return;
   }
@@ -62,7 +60,7 @@ MAKE_HOOK_MATCH(BeatmapObjectCallbackController_Start, &BeatmapCallbacksControll
 
 MAKE_HOOK_MATCH(BeatmapCallbacksController_Dispose, &BeatmapCallbacksController::Dispose, void,
                 BeatmapCallbacksController* self) {
-  activeControllers.erase(self);
+  if (activeController == self) activeController = nullptr;
   BeatmapCallbacksController_Dispose(self);
 }
 
