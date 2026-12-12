@@ -18,10 +18,6 @@ SafePtr<BpmController> TracksStatic::bpmController;
 namespace {
 SafePtr<BeatmapCallbacksController> activeController;
 
-bool isActive(BeatmapCallbacksController* controller) {
-  return activeController && activeController.ptr() == controller;
-}
-
 custom_types::Helpers::Coroutine updatePathAnimations(SafePtr<BeatmapCallbacksController> controller) {
   IL2CPP_CATCH_HANDLER(while (true) {
     Events::UpdateCoroutines(controller.ptr());
@@ -41,7 +37,7 @@ custom_types::Helpers::Coroutine updateAnimateTracks(SafePtr<BeatmapCallbacksCon
 MAKE_HOOK_MATCH(BeatmapObjectCallbackController_Start, &BeatmapCallbacksController::ManualUpdate, void,
                 BeatmapCallbacksController* self, float songTime) {
   BeatmapObjectCallbackController_Start(self, songTime);
-  if (isActive(self)) return;
+  if (activeController) return;
 
   auto beatmap = il2cpp_utils::try_cast<CustomJSONData::CustomBeatmapData>(self->_beatmapData);
   if (!beatmap || !beatmap.value()->customData) return;
@@ -63,7 +59,7 @@ MAKE_HOOK_MATCH(BeatmapObjectCallbackController_Start, &BeatmapCallbacksControll
 
 MAKE_HOOK_MATCH(BeatmapCallbacksController_Dispose, &BeatmapCallbacksController::Dispose, void,
                 BeatmapCallbacksController* self) {
-  if (isActive(self)) activeController.clear();
+  activeController.clear();
   BeatmapCallbacksController_Dispose(self);
 }
 
