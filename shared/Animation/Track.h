@@ -1,9 +1,13 @@
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include "../Vector.h"
 #include "../sv/small_vector.h"
 #include "../Constants.h"
@@ -27,23 +31,24 @@ struct PathPropertyW;
 using PropertyNames = Tracks::ffi::PropertyNames;
 
 struct TimeUnit {
-  Tracks::ffi::CTimeUnit time;
+  Tracks::ffi::CTimeUnit time{};
 
   constexpr TimeUnit(Tracks::ffi::CTimeUnit time) : time(time) {}
   constexpr TimeUnit() = default;
   constexpr TimeUnit(TimeUnit const&) = default;
+  constexpr TimeUnit& operator=(TimeUnit const&) = default;
 
   [[nodiscard]] constexpr operator Tracks::ffi::CTimeUnit() const {
     return time;
   }
 
   // get seconds
-  constexpr uint64_t get_seconds() const {
+  [[nodiscard]] constexpr uint64_t get_seconds() const {
     return time._0;
   }
 
   // get nanoseconds
-  constexpr uint64_t get_nanoseconds() const {
+  [[nodiscard]] constexpr uint64_t get_nanoseconds() const {
     return time._1;
   }
 
@@ -53,8 +58,7 @@ struct TimeUnit {
   }
 
   constexpr bool operator>(TimeUnit o) const {
-    return get_seconds() > o.get_seconds() ||
-           (o.get_seconds() == get_seconds() && get_nanoseconds() > o.get_nanoseconds());
+    return o < *this;
   }
 
   constexpr bool operator==(TimeUnit o) const {
@@ -62,306 +66,210 @@ struct TimeUnit {
   }
 
   constexpr bool operator!=(TimeUnit o) const {
-    return get_seconds() != o.get_seconds() || get_nanoseconds() != o.get_nanoseconds();
+    return !(*this == o);
   }
 
   constexpr bool operator<=(TimeUnit o) const {
-    return o == *this || *this < o;
+    return !(o < *this);
   }
 
   constexpr bool operator>=(TimeUnit o) const {
-    return o == *this || *this > o;
+    return !(*this < o);
   }
 };
 
-/// Owned by TrackW
+/// Non-owning, non-null view of a track property. Valid while the track's holder is not mutated.
 struct PropertyW {
   Tracks::ffi::ValueProperty* property;
 
-  constexpr PropertyW() = default;
-  constexpr PropertyW(Tracks::ffi::ValueProperty* property) : property(property) {}
-
-  operator Tracks::ffi::ValueProperty const*() const {
-    return property;
-  }
-  operator Tracks::ffi::ValueProperty*() const {
-    return property;
-  }
-  operator bool() const {
-    return property != nullptr;
+  /// Nullopt if `property` is null.
+  [[nodiscard]] static constexpr std::optional<PropertyW> From(Tracks::ffi::ValueProperty* property) {
+    if (!property) return std::nullopt;
+    return PropertyW(property);
   }
 
   [[nodiscard]] Tracks::ffi::WrapBaseValueType GetType() const {
-    CRASH_UNLESS(property);
-
     return Tracks::ffi::property_get_type(property);
   }
+
   [[nodiscard]] Tracks::ffi::CValueProperty GetValue() const {
-    CRASH_UNLESS(property);
     return Tracks::ffi::property_get_value(property);
   }
 
   [[nodiscard]] TimeUnit GetTime() const {
-    CRASH_UNLESS(property);
-
     return Tracks::ffi::property_get_last_updated(property);
   }
 
-  constexpr bool hasUpdated(Tracks::ffi::CValueProperty value, TimeUnit lastCheckedTime = {}) const {
+  [[nodiscard]] static constexpr bool hasUpdated(Tracks::ffi::CValueProperty const& value,
+                                                 TimeUnit lastCheckedTime = {}) {
     return lastCheckedTime == TimeUnit() || TimeUnit(value.last_updated) >= lastCheckedTime;
   }
 
+  /// The value as `T` if it is set and was updated since `lastCheckedTime`.
+  template <typename T>
+  [[nodiscard]] static constexpr std::optional<T> Read(Tracks::ffi::CValueProperty const& value,
+                                                       TimeUnit lastCheckedTime = {}) {
+    if (!value.value.has_value || !hasUpdated(value, lastCheckedTime)) return std::nullopt;
+    return TracksAD::As<T>(value.value.value);
+  }
+
+  template <typename T> [[nodiscard]] std::optional<T> Get(TimeUnit lastCheckedTime = {}) const {
+    return Read<T>(GetValue(), lastCheckedTime);
+  }
+
   [[nodiscard]] std::optional<NEVector::Quaternion> GetQuat(TimeUnit lastCheckedTime = {}) const {
-    auto value = GetValue();
-    if (!value.value.has_value) {
-      return std::nullopt;
-    }
-    if (!hasUpdated(value, lastCheckedTime)) {
-      return std::nullopt;
-    }
-    if (value.value.value.ty != Tracks::ffi::WrapBaseValueType::Quat) {
-      return std::nullopt;
-    }
-    auto v = value.value.value.value;
-    return NEVector::Quaternion{ v.quat.x, v.quat.y, v.quat.z, v.quat.w };
+    return Get<NEVector::Quaternion>(lastCheckedTime);
   }
   [[nodiscard]] std::optional<NEVector::Vector3> GetVec3(TimeUnit lastCheckedTime = {}) const {
-    auto value = GetValue();
-    if (!value.value.has_value) return std::nullopt;
-    if (!hasUpdated(value, lastCheckedTime)) return std::nullopt;
-    if (value.value.value.ty != Tracks::ffi::WrapBaseValueType::Vec3) return std::nullopt;
-
-    auto v = value.value.value.value;
-    return NEVector::Vector3{ v.vec3.x, v.vec3.y, v.vec3.z };
+    return Get<NEVector::Vector3>(lastCheckedTime);
   }
   [[nodiscard]] std::optional<NEVector::Vector4> GetVec4(TimeUnit lastCheckedTime = {}) const {
-    auto value = GetValue();
-    if (!value.value.has_value) return std::nullopt;
-    if (!hasUpdated(value, lastCheckedTime)) return std::nullopt;
-    if (value.value.value.ty != Tracks::ffi::WrapBaseValueType::Vec4) return std::nullopt;
-    auto v = value.value.value.value;
-
-    return NEVector::Vector4{ v.vec4.x, v.vec4.y, v.vec4.z, v.vec4.w };
+    return Get<NEVector::Vector4>(lastCheckedTime);
   }
   [[nodiscard]] std::optional<float> GetFloat(TimeUnit lastCheckedTime = {}) const {
-    auto value = GetValue();
-    if (!value.value.has_value) return std::nullopt;
-    if (!hasUpdated(value, lastCheckedTime)) return std::nullopt;
-    if (value.value.value.ty != Tracks::ffi::WrapBaseValueType::Float) return std::nullopt;
-
-    return value.value.value.value.float_v;
+    return Get<float>(lastCheckedTime);
   }
+
+private:
+  constexpr explicit PropertyW(Tracks::ffi::ValueProperty* property) : property(property) {}
 };
 
-/// Owned by TrackW
+/// Non-owning, non-null view of a track path property. Valid while the track's holder is not mutated.
 struct PathPropertyW {
   Tracks::ffi::PathProperty* property;
-  std::shared_ptr<TracksAD::BaseProviderContextW> internal_tracks_context;
+  Tracks::ffi::BaseProviderContext const* context;
 
-  PathPropertyW(Tracks::ffi::PathProperty* property,
-                std::shared_ptr<TracksAD::BaseProviderContextW> internal_tracks_context)
-      : property(property), internal_tracks_context(internal_tracks_context) {}
-  operator Tracks::ffi::PathProperty*() const {
-    return property;
-  }
-  operator Tracks::ffi::PathProperty const*() const {
-    return property;
-  }
-  operator bool() const {
-    return property != nullptr;
+  /// Nullopt if `property` is null.
+  [[nodiscard]] static constexpr std::optional<PathPropertyW> From(Tracks::ffi::PathProperty* property,
+                                                                   Tracks::ffi::BaseProviderContext const* context) {
+    if (!property) return std::nullopt;
+    return PathPropertyW(property, context);
   }
 
-  [[nodiscard]]
-  float GetTime() const {
+  [[nodiscard]] float GetTime() const {
     return Tracks::ffi::path_property_get_time(property);
-  }
-
-  [[nodiscard]]
-  std::optional<Tracks::ffi::WrapBaseValue> Interpolate(float time) const {
-    auto result = Tracks::ffi::path_property_interpolate(property, time, *this->internal_tracks_context);
-    if (!result.has_value) {
-      return std::nullopt;
-    }
-
-    return result.value;
-  }
-
-  [[nodiscard]]
-  std::optional<NEVector::Vector3> InterpolateVec3(float time) const {
-    auto result = Interpolate(time);
-    if (!result) return std::nullopt;
-    auto unwrapped = *result;
-    if (unwrapped.ty != Tracks::ffi::WrapBaseValueType::Vec3) {
-      return std::nullopt;
-    }
-
-    return NEVector::Vector3{ unwrapped.value.vec3.x, unwrapped.value.vec3.y, unwrapped.value.vec3.z };
-  }
-
-  [[nodiscard]]
-  std::optional<NEVector::Vector4> InterpolateVec4(float time) const {
-    auto result = Interpolate(time);
-    if (!result) return std::nullopt;
-    auto unwrapped = *result;
-    if (unwrapped.ty != Tracks::ffi::WrapBaseValueType::Vec4) {
-      return std::nullopt;
-    }
-
-    return NEVector::Vector4{ unwrapped.value.vec4.x, unwrapped.value.vec4.y, unwrapped.value.vec4.z,
-                              unwrapped.value.vec4.w };
-  }
-
-  [[nodiscard]]
-  std::optional<NEVector::Quaternion> InterpolateQuat(float time) const {
-    auto result = Interpolate(time);
-    if (!result) return std::nullopt;
-    auto unwrapped = *result;
-    if (unwrapped.ty != Tracks::ffi::WrapBaseValueType::Quat) {
-      return std::nullopt;
-    }
-
-    return NEVector::Quaternion{ unwrapped.value.quat.x, unwrapped.value.quat.y, unwrapped.value.quat.z,
-                                 unwrapped.value.quat.w };
-  }
-
-  [[nodiscard]]
-  std::optional<float> InterpolateLinear(float time) const {
-    auto result = Interpolate(time);
-    if (!result) return std::nullopt;
-    if (result->ty != Tracks::ffi::WrapBaseValueType::Float) {
-      return std::nullopt;
-    }
-
-    return result->value.float_v;
   }
 
   [[nodiscard]] Tracks::ffi::WrapBaseValueType GetType() const {
     return Tracks::ffi::path_property_get_type(property);
   }
 
-  // [[nodiscard]] float GetTime() const {
-  //   return Tracks::ffi::path_property_get_time(property);
-  // }
+  /// Nullopt if the path has no points.
+  [[nodiscard]] std::optional<Tracks::ffi::WrapBaseValue> Interpolate(float time) const {
+    auto result = Tracks::ffi::path_property_interpolate(property, time, context);
+    if (!result.has_value) return std::nullopt;
+    return result.value;
+  }
 
-  // void SetTime(float time) const {
-  //   Tracks::ffi::path_property_set_time(property, time);
-  // }
+  template <typename T> [[nodiscard]] std::optional<T> InterpolateAs(float time) const {
+    auto result = Interpolate(time);
+    if (!result) return std::nullopt;
+    return TracksAD::As<T>(*result);
+  }
 
-  // void Finish() const {
-  //   Tracks::ffi::path_property_finish(property);
-  // }
+  /**
+   * @brief Samples the path at many times (e.g. one per object) in a single FFI call.
+   * @return false if the path has no points, in which case `out` is untouched.
+   */
+  bool InterpolateBatch(std::span<float const> times, std::span<Tracks::ffi::WrapBaseValue> out) const {
+    if (times.size() != out.size()) throw std::invalid_argument("times and out differ in length");
+    return Tracks::ffi::path_property_interpolate_batch(property, times.data(), out.data(), times.size(), context);
+  }
 
-  // void Init(std::optional<PointDefinitionW> newPointData) const {
-  //   Tracks::ffi::path_property_init(property, newPointData.value_or(PointDefinitionW(nullptr)));
-  // }
+  [[nodiscard]] std::optional<NEVector::Vector3> InterpolateVec3(float time) const {
+    return InterpolateAs<NEVector::Vector3>(time);
+  }
+  [[nodiscard]] std::optional<NEVector::Vector4> InterpolateVec4(float time) const {
+    return InterpolateAs<NEVector::Vector4>(time);
+  }
+  [[nodiscard]] std::optional<NEVector::Quaternion> InterpolateQuat(float time) const {
+    return InterpolateAs<NEVector::Quaternion>(time);
+  }
+  [[nodiscard]] std::optional<float> InterpolateLinear(float time) const {
+    return InterpolateAs<float>(time);
+  }
+
+private:
+  constexpr PathPropertyW(Tracks::ffi::PathProperty* property, Tracks::ffi::BaseProviderContext const* context)
+      : property(property), context(context) {}
 };
-struct PropertiesMapW {
-  PropertiesMapW(Tracks::ffi::CPropertiesMap map)
-      : position(map.position), offsetPosition(map.offset_position), rotation(map.rotation), scale(map.scale), 
-        localRotation(map.local_rotation), localPosition(map.local_position), dissolve(map.dissolve), 
-        dissolveArrow(map.dissolve_arrow), time(map.time), cuttable(map.cuttable), color(map.color), 
-        attentuation(map.attentuation), fogOffset(map.fog_offset), heightFogStartY(map.height_fog_start_y), 
-        heightFogHeight(map.height_fog_height) {}
 
-  PropertyW position;
-  PropertyW offsetPosition;
-  PropertyW rotation;
-  PropertyW offsetRotation;
-  PropertyW scale;
-  PropertyW localRotation;
-  PropertyW localPosition;
-  PropertyW dissolve;
-  PropertyW dissolveArrow;
-  PropertyW time;
-  PropertyW cuttable;
-  PropertyW color;
-  PropertyW attentuation;
-  PropertyW fogOffset;
-  PropertyW heightFogStartY;
-  PropertyW heightFogHeight;
+struct PropertiesMapW {
+  PropertiesMapW(Tracks::ffi::CPropertiesMap const& map)
+      : position(PropertyW::From(map.position)), offsetPosition(PropertyW::From(map.offset_position)),
+        rotation(PropertyW::From(map.rotation)), offsetRotation(PropertyW::From(map.offset_rotation)),
+        scale(PropertyW::From(map.scale)), localRotation(PropertyW::From(map.local_rotation)),
+        localPosition(PropertyW::From(map.local_position)), dissolve(PropertyW::From(map.dissolve)),
+        dissolveArrow(PropertyW::From(map.dissolve_arrow)), time(PropertyW::From(map.time)),
+        cuttable(PropertyW::From(map.cuttable)), color(PropertyW::From(map.color)),
+        attentuation(PropertyW::From(map.attentuation)), fogOffset(PropertyW::From(map.fog_offset)),
+        heightFogStartY(PropertyW::From(map.height_fog_start_y)),
+        heightFogHeight(PropertyW::From(map.height_fog_height)) {}
+
+  std::optional<PropertyW> position;
+  std::optional<PropertyW> offsetPosition;
+  std::optional<PropertyW> rotation;
+  std::optional<PropertyW> offsetRotation;
+  std::optional<PropertyW> scale;
+  std::optional<PropertyW> localRotation;
+  std::optional<PropertyW> localPosition;
+  std::optional<PropertyW> dissolve;
+  std::optional<PropertyW> dissolveArrow;
+  std::optional<PropertyW> time;
+  std::optional<PropertyW> cuttable;
+  std::optional<PropertyW> color;
+  std::optional<PropertyW> attentuation;
+  std::optional<PropertyW> fogOffset;
+  std::optional<PropertyW> heightFogStartY;
+  std::optional<PropertyW> heightFogHeight;
 };
 
 struct PathPropertiesMapW {
-  PathPropertiesMapW(Tracks::ffi::CPathPropertiesMap map,
-                     std::shared_ptr<TracksAD::BaseProviderContextW> internal_tracks_context)
-      : position(map.position, internal_tracks_context), offsetPosition(map.offset_position, internal_tracks_context), 
-        rotation(map.rotation, internal_tracks_context), offsetRotation(map.offset_rotation, internal_tracks_context), 
-        scale(map.scale, internal_tracks_context), localRotation(map.local_rotation, internal_tracks_context), 
-        localPosition(map.local_position, internal_tracks_context), definitePosition(map.definite_position, internal_tracks_context), 
-        dissolve(map.dissolve, internal_tracks_context), dissolveArrow(map.dissolve_arrow, internal_tracks_context),
-        cuttable(map.cuttable, internal_tracks_context), color(map.color, internal_tracks_context) {}
+  PathPropertiesMapW(Tracks::ffi::CPathPropertiesMap const& map, Tracks::ffi::BaseProviderContext const* context)
+      : position(PathPropertyW::From(map.position, context)),
+        offsetPosition(PathPropertyW::From(map.offset_position, context)),
+        rotation(PathPropertyW::From(map.rotation, context)),
+        offsetRotation(PathPropertyW::From(map.offset_rotation, context)),
+        scale(PathPropertyW::From(map.scale, context)),
+        localRotation(PathPropertyW::From(map.local_rotation, context)),
+        localPosition(PathPropertyW::From(map.local_position, context)),
+        definitePosition(PathPropertyW::From(map.definite_position, context)),
+        dissolve(PathPropertyW::From(map.dissolve, context)),
+        dissolveArrow(PathPropertyW::From(map.dissolve_arrow, context)),
+        cuttable(PathPropertyW::From(map.cuttable, context)), color(PathPropertyW::From(map.color, context)) {}
 
-  PathPropertyW position;
-  PathPropertyW offsetPosition;
-  PathPropertyW rotation;
-  PathPropertyW offsetRotation;
-  PathPropertyW scale;
-  PathPropertyW localRotation;
-  PathPropertyW localPosition;
-  PathPropertyW definitePosition;
-  PathPropertyW dissolve;
-  PathPropertyW dissolveArrow;
-  PathPropertyW cuttable;
-  PathPropertyW color;
+  std::optional<PathPropertyW> position;
+  std::optional<PathPropertyW> offsetPosition;
+  std::optional<PathPropertyW> rotation;
+  std::optional<PathPropertyW> offsetRotation;
+  std::optional<PathPropertyW> scale;
+  std::optional<PathPropertyW> localRotation;
+  std::optional<PathPropertyW> localPosition;
+  std::optional<PathPropertyW> definitePosition;
+  std::optional<PathPropertyW> dissolve;
+  std::optional<PathPropertyW> dissolveArrow;
+  std::optional<PathPropertyW> cuttable;
+  std::optional<PathPropertyW> color;
 };
 
 struct PropertiesValuesW {
-  constexpr PropertiesValuesW(Tracks::ffi::CPropertiesValues values)  {
-    if (values.position.has_value) {
-      position = NEVector::Vector3{ values.position.value.x, values.position.value.y, values.position.value.z };
-    }
-    if (values.offset_position.has_value) {
-      offsetPosition = NEVector::Vector3{ values.offset_position.value.x, values.offset_position.value.y, values.offset_position.value.z };
-    }
-    if (values.rotation.has_value) {
-      rotation = NEVector::Quaternion{ values.rotation.value.x, values.rotation.value.y, values.rotation.value.z,
-                                       values.rotation.value.w };
-    }
-    if (values.offset_rotation.has_value) {
-      offsetRotation = NEVector::Quaternion{ values.offset_rotation.value.x, values.offset_rotation.value.y, values.offset_rotation.value.z,
-                                       values.offset_rotation.value.w };
-    }
-    if (values.scale.has_value) {
-      scale = NEVector::Vector3{ values.scale.value.x, values.scale.value.y, values.scale.value.z };
-    }
-    if (values.local_rotation.has_value) {
-      localRotation = NEVector::Quaternion{ values.local_rotation.value.x, values.local_rotation.value.y,
-                                            values.local_rotation.value.z, values.local_rotation.value.w };
-    }
-    if (values.local_position.has_value) {
-      localPosition =
-          NEVector::Vector3{ values.local_position.value.x, values.local_position.value.y,
-                             values.local_position.value.z };
-    }
-    if (values.dissolve.has_value) {
-      dissolve = values.dissolve.value;
-    }
-    if (values.dissolve_arrow.has_value) {
-      dissolveArrow = values.dissolve_arrow.value;
-    }
-    if (values.time.has_value) {
-      time = values.time.value;
-    }
-    if (values.cuttable.has_value) {
-      cuttable = values.cuttable.value;
-    }
-    if (values.color.has_value) {
-      color = NEVector::Vector4{ values.color.value.x, values.color.value.y, values.color.value.z,
-                                 values.color.value.w };
-    }
-    if (values.attentuation.has_value) {
-      attentuation = values.attentuation.value;
-    }
-    if (values.fog_offset.has_value) {
-      fogOffset = values.fog_offset.value;
-    }
-    if (values.height_fog_start_y.has_value) {
-      heightFogStartY = values.height_fog_start_y.value;
-    }
-    if (values.height_fog_height.has_value) {
-      heightFogHeight = values.height_fog_height.value;
-    }
-  }
+  constexpr PropertiesValuesW() = default;
+  constexpr PropertiesValuesW(Tracks::ffi::CPropertiesValues const& values)
+      : position(TracksAD::details::FromOption(values.position)),
+        offsetPosition(TracksAD::details::FromOption(values.offset_position)),
+        rotation(TracksAD::details::FromOption(values.rotation)),
+        offsetRotation(TracksAD::details::FromOption(values.offset_rotation)),
+        scale(TracksAD::details::FromOption(values.scale)),
+        localRotation(TracksAD::details::FromOption(values.local_rotation)),
+        localPosition(TracksAD::details::FromOption(values.local_position)),
+        dissolve(TracksAD::details::FromOption(values.dissolve)),
+        dissolveArrow(TracksAD::details::FromOption(values.dissolve_arrow)),
+        time(TracksAD::details::FromOption(values.time)), cuttable(TracksAD::details::FromOption(values.cuttable)),
+        color(TracksAD::details::FromOption(values.color)),
+        attentuation(TracksAD::details::FromOption(values.attentuation)),
+        fogOffset(TracksAD::details::FromOption(values.fog_offset)),
+        heightFogStartY(TracksAD::details::FromOption(values.height_fog_start_y)),
+        heightFogHeight(TracksAD::details::FromOption(values.height_fog_height)) {}
 
   std::optional<NEVector::Vector3> position;
   std::optional<NEVector::Vector3> offsetPosition;
@@ -382,50 +290,19 @@ struct PropertiesValuesW {
 };
 
 struct PathPropertiesValuesW {
-  constexpr PathPropertiesValuesW(Tracks::ffi::CPathPropertiesValues values)  {
-    if (values.position.has_value) {
-      position = NEVector::Vector3{ values.position.value.x, values.position.value.y, values.position.value.z };
-    }
-    if (values.offset_position.has_value) {
-      offsetPosition = NEVector::Vector3{ values.offset_position.value.x, values.offset_position.value.y, values.offset_position.value.z };
-    }
-    if (values.rotation.has_value) {
-      rotation = NEVector::Quaternion{ values.rotation.value.x, values.rotation.value.y, values.rotation.value.z,
-                                       values.rotation.value.w };
-    }
-    if (values.offset_rotation.has_value) {
-      offsetRotation = NEVector::Quaternion{ values.offset_rotation.value.x, values.offset_rotation.value.y, values.offset_rotation.value.z,
-                                       values.offset_rotation.value.w };
-    }
-    if (values.scale.has_value) {
-      scale = NEVector::Vector3{ values.scale.value.x, values.scale.value.y, values.scale.value.z };
-    }
-    if (values.local_rotation.has_value) {
-      localRotation = NEVector::Quaternion{ values.local_rotation.value.x, values.local_rotation.value.y,
-                                            values.local_rotation.value.z, values.local_rotation.value.w };
-    }
-    if (values.local_position.has_value) {
-      localPosition =
-          NEVector::Vector3{ values.local_position.value.x, values.local_position.value.y,
-                             values.local_position.value.z };
-    }
-    if (values.definite_position.has_value) {
-      definitePosition = values.definite_position.value;
-    }
-    if (values.dissolve.has_value) {
-      dissolve = values.dissolve.value;
-    }
-    if (values.dissolve_arrow.has_value) {
-      dissolveArrow = values.dissolve_arrow.value;
-    }
-    if (values.cuttable.has_value) {
-      cuttable = values.cuttable.value;
-    }
-    if (values.color.has_value) {
-      color = NEVector::Vector4{ values.color.value.x, values.color.value.y, values.color.value.z,
-                                 values.color.value.w };
-    }
-  }
+  constexpr PathPropertiesValuesW() = default;
+  constexpr PathPropertiesValuesW(Tracks::ffi::CPathPropertiesValues const& values)
+      : position(TracksAD::details::FromOption(values.position)),
+        offsetPosition(TracksAD::details::FromOption(values.offset_position)),
+        rotation(TracksAD::details::FromOption(values.rotation)),
+        offsetRotation(TracksAD::details::FromOption(values.offset_rotation)),
+        scale(TracksAD::details::FromOption(values.scale)),
+        localRotation(TracksAD::details::FromOption(values.local_rotation)),
+        localPosition(TracksAD::details::FromOption(values.local_position)),
+        definitePosition(TracksAD::details::FromOption(values.definite_position)),
+        dissolve(TracksAD::details::FromOption(values.dissolve)),
+        dissolveArrow(TracksAD::details::FromOption(values.dissolve_arrow)),
+        cuttable(TracksAD::details::FromOption(values.cuttable)), color(TracksAD::details::FromOption(values.color)) {}
 
   std::optional<NEVector::Vector3> position;
   std::optional<NEVector::Vector3> offsetPosition;
@@ -434,34 +311,47 @@ struct PathPropertiesValuesW {
   std::optional<NEVector::Vector3> scale;
   std::optional<NEVector::Quaternion> localRotation;
   std::optional<NEVector::Vector3> localPosition;
-  std::optional<float> definitePosition;
+  std::optional<NEVector::Vector3> definitePosition;
   std::optional<float> dissolve;
   std::optional<float> dissolveArrow;
   std::optional<float> cuttable;
   std::optional<NEVector::Vector4> color;
 };
 
+struct TrackW;
+
+namespace TracksAD::details {
+using GameObjectCallback = std::function<void(UnityEngine::GameObject*, bool)>;
+using CWrappedCallback = decltype(Tracks::ffi::track_register_game_object_callback(nullptr, nullptr, nullptr));
+
+/// Keeps registered callbacks alive until they are removed.
+inline std::unordered_map<CWrappedCallback, std::unique_ptr<GameObjectCallback>>& GameObjectCallbacks() {
+  static std::unordered_map<CWrappedCallback, std::unique_ptr<GameObjectCallback>> callbacks;
+  return callbacks;
+}
+} // namespace TracksAD::details
+
+/// Copyable handle to a track in a beatmap's `TracksHolderW`.
 struct TrackW {
-  Tracks::ffi::TrackKeyFFI track = Tracks::ffi::TrackKeyFFI{ static_cast<uint64_t>(-1) };
+  Tracks::ffi::TrackKeyFFI track = Tracks::ffi::TrackKeyFFI{ UINT64_MAX };
   std::shared_ptr<TracksAD::TracksHolderW> internal_tracks_context;
   std::shared_ptr<TracksAD::BaseProviderContextW> base_provider_context;
-  bool v2;
+  bool v2 = false;
 
-  // using CWrappedCallback = void (* *)(struct Tracks::ffi::GameObject, bool, void*);
-  using CWrappedCallback = decltype(Tracks::ffi::track_register_game_object_callback(nullptr, nullptr, nullptr));
+  using CWrappedCallback = TracksAD::details::CWrappedCallback;
 
-  constexpr TrackW() = default;
+  TrackW() = default;
   TrackW(Tracks::ffi::TrackKeyFFI track, bool v2, std::shared_ptr<TracksAD::TracksHolderW> internal_tracks_context,
          std::shared_ptr<TracksAD::BaseProviderContextW> base_provider_context)
-      : track(track), v2(v2), internal_tracks_context(internal_tracks_context),
-        base_provider_context(base_provider_context) {}
+      : track(track), internal_tracks_context(std::move(internal_tracks_context)),
+        base_provider_context(std::move(base_provider_context)), v2(v2) {}
 
   operator Tracks::ffi::TrackKeyFFI() const {
     return track;
   }
 
-  operator bool() const {
-    return track._0 != -1;
+  explicit operator bool() const {
+    return !TracksAD::details::IsNull(track) && internal_tracks_context;
   }
 
   bool operator==(TrackW const& rhs) const {
@@ -472,176 +362,185 @@ struct TrackW {
     return this->track._0 < rhs.track._0;
   }
 
-  [[nodiscard]] Tracks::ffi::Track* getTrackPtr() const {
-    return Tracks::ffi::tracks_holder_get_track_mut(*internal_tracks_context, track);
+  /// Nullopt if the track is invalid. Valid until a track is added to the holder.
+  [[nodiscard]] std::optional<Tracks::ffi::Track*> getTrackPtr() const {
+    if (!internal_tracks_context) return std::nullopt;
+    return internal_tracks_context->GetTrack(track);
   }
 
-  Tracks::ffi::PropertyNames AliasPropertyName(Tracks::ffi::PropertyNames original) const {
-    // if v3, return original
-    if (!v2) return original;
-    // alias offsetPosition into position
-    if (original == Tracks::ffi::PropertyNames::OffsetPosition) return Tracks::ffi::PropertyNames::Position;
+  [[nodiscard]] Tracks::ffi::BaseProviderContext const* getContextPtr() const {
+    return base_provider_context ? base_provider_context->get() : nullptr;
+  }
 
+  [[nodiscard]] Tracks::ffi::PropertyNames AliasPropertyName(Tracks::ffi::PropertyNames original) const {
+    // v2 maps aliased offsetPosition into position
+    if (v2 && original == Tracks::ffi::PropertyNames::OffsetPosition) return Tracks::ffi::PropertyNames::Position;
     return original;
   }
 
-  std::string_view AliasPropertyName(std::string_view original) const {
-    // if v3, return original
-    if (!v2) return original;
-    // alias offsetPosition into position
-    if (original == TracksAD::Constants::OFFSET_POSITION) return TracksAD::Constants::POSITION;
-
+  [[nodiscard]] std::string_view AliasPropertyName(std::string_view original) const {
+    // v2 maps aliased offsetPosition into position
+    if (v2 && original == TracksAD::Constants::OFFSET_POSITION) return TracksAD::Constants::POSITION;
     return original;
   }
 
-  [[nodiscard]] PropertyW GetProperty(std::string_view name) const {
-    auto ptr = getTrackPtr();
-    auto prop = Tracks::ffi::track_get_property(ptr, AliasPropertyName(name).data());
-    return PropertyW(prop);
+  /// Nullopt if the track has no property `name`.
+  [[nodiscard]] std::optional<PropertyW> GetProperty(std::string_view name) const {
+    return PropertyW::From(Tracks::ffi::track_get_property(rawTrack(), AliasPropertyName(name).data()));
   }
-  [[nodiscard]] PropertyW GetPropertyNamed(Tracks::ffi::PropertyNames name) const {
-    auto ptr = getTrackPtr();
-    auto prop = Tracks::ffi::track_get_property_by_name(ptr, AliasPropertyName(name));
-    return PropertyW(prop);
+  [[nodiscard]] std::optional<PropertyW> GetPropertyNamed(Tracks::ffi::PropertyNames name) const {
+    return PropertyW::From(Tracks::ffi::track_get_property_by_name(rawTrack(), AliasPropertyName(name)));
   }
 
-  [[nodiscard]] PathPropertyW GetPathProperty(std::string_view name) const {
-    auto ptr = getTrackPtr();
-    auto prop = Tracks::ffi::track_get_path_property(ptr, AliasPropertyName(name).data());
-    return PathPropertyW(prop, base_provider_context);
+  /// Nullopt if the track has no path property `name`.
+  [[nodiscard]] std::optional<PathPropertyW> GetPathProperty(std::string_view name) const {
+    return PathPropertyW::From(Tracks::ffi::track_get_path_property(rawTrack(), AliasPropertyName(name).data()),
+                               getContextPtr());
   }
-  [[nodiscard]] PathPropertyW GetPathPropertyNamed(Tracks::ffi::PropertyNames name) const {
-    auto track = getTrackPtr();
-    auto prop = Tracks::ffi::track_get_path_property_by_name(getTrackPtr(), AliasPropertyName(name));
-    return PathPropertyW(prop, base_provider_context);
-  }
-
-  [[nodiscard]]
-  PropertiesMapW GetPropertiesMapW() const {
-    auto track = getTrackPtr();
-    auto map = Tracks::ffi::track_get_properties_map(track);
-    return PropertiesMapW(map);
+  [[nodiscard]] std::optional<PathPropertyW> GetPathPropertyNamed(Tracks::ffi::PropertyNames name) const {
+    return PathPropertyW::From(Tracks::ffi::track_get_path_property_by_name(rawTrack(), AliasPropertyName(name)),
+                               getContextPtr());
   }
 
-  [[nodiscard]]
-  PathPropertiesMapW GetPathPropertiesMapW() const {
-    auto track = getTrackPtr();
-    auto map = Tracks::ffi::track_get_path_properties_map(track);
-    return PathPropertiesMapW(map, base_provider_context);
+  /// Value of property `name` as `T`, if it exists, is set and was updated since `lastCheckedTime`.
+  template <typename T>
+  [[nodiscard]] std::optional<T> GetPropertyValue(Tracks::ffi::PropertyNames name, TimeUnit lastCheckedTime = {}) const {
+    auto property = GetPropertyNamed(name);
+    if (!property) return std::nullopt;
+    return property->Get<T>(lastCheckedTime);
   }
 
-  [[nodiscard]]
-  PropertiesValuesW GetPropertiesValuesW() const {
-    auto track = getTrackPtr();
-    auto values = Tracks::ffi::track_get_properties_values(track);
-    return PropertiesValuesW(values);
-  }
-
-  [[nodiscard]]
-  PathPropertiesValuesW GetPathPropertiesValuesW(float time) const {
-    auto track = getTrackPtr();
-    auto values = Tracks::ffi::track_get_path_properties_values(track, time, *base_provider_context);
-    return PathPropertiesValuesW(values);
-  }
-
-  void RegisterGameObject(UnityEngine::GameObject* gameObject) const {
-    auto ptr = getTrackPtr();
-    Tracks::ffi::track_register_game_object(ptr, Tracks::ffi::GameObject{ .ptr = gameObject });
-  }
-
-  void UnregisterGameObject(UnityEngine::GameObject* gameObject) const {
-    auto track = getTrackPtr();
-    Tracks::ffi::track_unregister_game_object(track, Tracks::ffi::GameObject{ .ptr = gameObject });
-  }
-
-  // very nasty
-  CWrappedCallback RegisterGameObjectCallback(std::function<void(UnityEngine::GameObject*, bool)> callback) const {
-    if (!callback) {
-      return nullptr;
-    }
-
-    // leaks memory, oh well
-    auto* callbackPtr = new std::function<void(UnityEngine::GameObject*, bool)>(std::move(callback));
-
-    // wrap the callback to a function pointer
-    // this is a C-style function pointer that can be used in the FFI
-    auto wrapper = +[](Tracks::ffi::GameObject gameObjectWrapper, bool isNew, void* userData) {
-      auto* cb = reinterpret_cast<std::function<void(UnityEngine::GameObject*, bool)>*>(userData);
-      auto gameObject = reinterpret_cast<UnityEngine::GameObject*>(const_cast<void*>(gameObjectWrapper.ptr));
-
-      (*cb)(gameObject, isNew);
-    };
-
-    auto track = getTrackPtr();
-    return Tracks::ffi::track_register_game_object_callback(track, wrapper, callbackPtr);
-  }
-
-  void RemoveGameObjectCallback(CWrappedCallback callback) const {
-    if (!callback) {
-      return;
-    }
-
-    auto track = getTrackPtr();
-    Tracks::ffi::track_remove_game_object_callback(track, callback);
-  }
-
-  void RegisterProperty(std::string_view id, PropertyW property) {
-    auto track = getTrackPtr();
-    Tracks::ffi::track_register_property(track, id.data(), const_cast<Tracks::ffi::ValueProperty*>(property.property));
-  }
-  void RegisterPathProperty(std::string_view id, PathPropertyW property) const {
-    auto track = getTrackPtr();
-    Tracks::ffi::track_register_path_property(track, id.data(), property);
+  /// Path property `name` interpolated at `time` as `T`, if it exists and has points.
+  template <typename T>
+  [[nodiscard]] std::optional<T> InterpolatePathProperty(Tracks::ffi::PropertyNames name, float time) const {
+    auto property = GetPathPropertyNamed(name);
+    if (!property) return std::nullopt;
+    return property->InterpolateAs<T>(time);
   }
 
   [[nodiscard]] Tracks::ffi::CPropertiesMap GetPropertiesMap() const {
-    auto track = getTrackPtr();
-    return Tracks::ffi::track_get_properties_map(track);
+    return Tracks::ffi::track_get_properties_map(rawTrack());
   }
-
   [[nodiscard]] Tracks::ffi::CPathPropertiesMap GetPathPropertiesMap() const {
-    auto track = getTrackPtr();
-    return Tracks::ffi::track_get_path_properties_map(track);
+    return Tracks::ffi::track_get_path_properties_map(rawTrack());
   }
 
-  /**
-   * @brief Get the Name object
-   *
-   * @return std::string_view Return a string view as the original string is leaked from the FFI.
-   */
-  [[nodiscard]] std::string_view GetName() const {
-    auto track = getTrackPtr();
-    return Tracks::ffi::track_get_name(track);
+  [[nodiscard]] PropertiesMapW GetPropertiesMapW() const {
+    return { GetPropertiesMap() };
+  }
+  [[nodiscard]] PathPropertiesMapW GetPathPropertiesMapW() const {
+    return { GetPathPropertiesMap(), getContextPtr() };
   }
 
-  /**
-   * @brief Set the Name object
-   *
-   * @param name The name to set
-   */
+  /// Current values of every property, in one FFI call.
+  [[nodiscard]] PropertiesValuesW GetPropertiesValuesW() const {
+    return Tracks::ffi::track_get_properties_values(rawTrack());
+  }
+
+  /// Every path property interpolated at `time`, in one FFI call.
+  [[nodiscard]] PathPropertiesValuesW GetPathPropertiesValuesW(float time) const {
+    return Tracks::ffi::track_get_path_properties_values(rawTrack(), time, getContextPtr());
+  }
+
+  /// Current property values of every track in `tracks`, in one FFI call.
+  [[nodiscard]] static sbo::small_vector<PropertiesValuesW, 4> GetPropertiesValuesW(std::span<TrackW const> tracks) {
+    sbo::small_vector<Tracks::ffi::Track const*, 4> ptrs;
+    ptrs.reserve(tracks.size());
+    for (auto const& t : tracks) {
+      ptrs.push_back(t.rawTrack());
+    }
+
+    sbo::small_vector<Tracks::ffi::CPropertiesValues, 4> raw(tracks.size());
+    Tracks::ffi::tracks_get_properties_values_batch(ptrs.data(), ptrs.size(), raw.data());
+
+    return { raw.begin(), raw.end() };
+  }
+
+  /// Path properties of every track in `tracks` interpolated at `time`.
+  [[nodiscard]] static sbo::small_vector<PathPropertiesValuesW, 4>
+  GetPathPropertiesValuesW(std::span<TrackW const> tracks, float time) {
+    sbo::small_vector<PathPropertiesValuesW, 4> values;
+    values.reserve(tracks.size());
+    for (auto const& t : tracks) {
+      values.emplace_back(t.GetPathPropertiesValuesW(time));
+    }
+    return values;
+  }
+
+  void RegisterGameObject(UnityEngine::GameObject* gameObject) const {
+    Tracks::ffi::track_register_game_object(rawTrack(), Tracks::ffi::GameObject{ .ptr = gameObject });
+  }
+
+  void UnregisterGameObject(UnityEngine::GameObject* gameObject) const {
+    Tracks::ffi::track_unregister_game_object(rawTrack(), Tracks::ffi::GameObject{ .ptr = gameObject });
+  }
+
+  /// Invokes `callback(gameObject, added)` when a game object is added to or removed from the track.
+  /// The returned handle must be passed to `RemoveGameObjectCallback`, which frees the callback.
+  /// Nullopt if `callback` is empty or registration failed.
+  std::optional<CWrappedCallback> RegisterGameObjectCallback(TracksAD::details::GameObjectCallback callback) const {
+    if (!callback) return std::nullopt;
+
+    auto owned = std::make_unique<TracksAD::details::GameObjectCallback>(std::move(callback));
+
+    auto wrapper = +[](Tracks::ffi::GameObject gameObjectWrapper, bool isNew, void* userData) {
+      auto const& cb = *static_cast<TracksAD::details::GameObjectCallback*>(userData);
+      auto* gameObject = static_cast<UnityEngine::GameObject*>(const_cast<void*>(gameObjectWrapper.ptr));
+      cb(gameObject, isNew);
+    };
+
+    auto handle = Tracks::ffi::track_register_game_object_callback(rawTrack(), wrapper, owned.get());
+    if (!handle) return std::nullopt;
+    TracksAD::details::GameObjectCallbacks().emplace(handle, std::move(owned));
+    return handle;
+  }
+
+  void RemoveGameObjectCallback(CWrappedCallback callback) const {
+    Tracks::ffi::track_remove_game_object_callback(rawTrack(), callback);
+    TracksAD::details::GameObjectCallbacks().erase(callback);
+  }
+
+  void RegisterProperty(std::string_view id, PropertyW property) const {
+    Tracks::ffi::track_register_property(rawTrack(), id.data(), property.property);
+  }
+  void RegisterPathProperty(std::string_view id, PathPropertyW property) const {
+    Tracks::ffi::track_register_path_property(rawTrack(), id.data(), property.property);
+  }
+
+  /// Nullopt if the track is invalid.
+  [[nodiscard]] std::optional<std::string> TryGetName() const {
+    return TracksAD::details::TakeRustString(Tracks::ffi::track_get_name(rawTrack()));
+  }
+
+  [[nodiscard]] std::string GetName() const {
+    return TryGetName().value_or("");
+  }
+
   void SetName(std::string_view name) const {
-    auto track = getTrackPtr();
-    Tracks::ffi::track_set_name(track, name.data());
+    Tracks::ffi::track_set_name(rawTrack(), name.data());
   }
 
+  /// Valid until the track's game objects change.
   [[nodiscard]] std::span<UnityEngine::GameObject* const> GetGameObjects() const {
     static_assert(sizeof(UnityEngine::GameObject*) == sizeof(Tracks::ffi::GameObject),
                   "Tracks wrapper and GameObject pointer do not match size!");
     std::size_t count = 0;
-    auto track = getTrackPtr();
-    auto const* ptr = Tracks::ffi::track_get_game_objects(track, &count);
-    auto const* castedPtr = reinterpret_cast<UnityEngine::GameObject* const*>(ptr);
+    auto const* ptr = Tracks::ffi::track_get_game_objects(rawTrack(), &count);
+    if (!ptr) return {};
+    return { reinterpret_cast<UnityEngine::GameObject* const*>(ptr), count };
+  }
 
-    return std::span<UnityEngine::GameObject* const>(castedPtr, count);
+private:
+  /// May be null; every `track_*` FFI function tolerates a null track.
+  [[nodiscard]] Tracks::ffi::Track* rawTrack() const {
+    return getTrackPtr().value_or(nullptr);
   }
 };
 
 namespace std {
 template <> struct hash<TrackW> {
   size_t operator()(TrackW const& obj) const {
-    size_t track_hash = std::hash<uint64_t>()(obj.track._0);
-
-    return track_hash;
+    return std::hash<uint64_t>()(obj.track._0);
   }
 };
 } // namespace std

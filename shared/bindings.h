@@ -15,11 +15,11 @@ enum WrapBaseValueType
   : uint8_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
-  Unknown = UINT8_MAX,
-  Vec3 = 0,
-  Quat = 1,
-  Vec4 = 2,
   Float = 3,
+  Vec3 = 0,
+  Vec4 = 2,
+  Quat = 1,
+  Unknown = UINT8_MAX,
 };
 #ifndef __cplusplus
 #if __STDC_VERSION__ >= 202311L
@@ -120,22 +120,14 @@ typedef enum CEventPropertyIdType {
   PropertyName = 1,
 } CEventPropertyIdType;
 
-/**
- * JSON FFI
- */
-typedef enum JsonValueType {
-  Number,
-  Null,
-  String,
-  Array,
-} JsonValueType;
-
 typedef struct BaseFFIProviderValues BaseFFIProviderValues;
 
 /**
  * Point definitions are used to describe what happens over the course of an animation,
  * they are used slightly differently for different properties.
  * They consist of a collection of points over time.
+ *
+ * Cloning is cheap because the underlying data is reference counted, so you can clone a point definition to use it in multiple places without copying the underlying data.
  */
 typedef struct BasePointDefinition BasePointDefinition;
 
@@ -160,8 +152,8 @@ typedef struct BasicPointDefinition_f32 BasicPointDefinition_f32;
  * A coroutine is a `CoroutineTask`: the state of one event that is still running.
  * It holds the target track and property, the start time, the duration (beats converted to
  * song time using the BPM), the easing, the repeat count and the point definition. Each poll
- * moves it forward and returns [`CoroutineResult::Yield`] (keep running) or
- * [`CoroutineResult::Break`] (finished; remove it). This mirrors the Unity coroutines
+ * runs one step, which returns [`ControlFlow::Continue`] (keep running) or
+ * [`ControlFlow::Break`] (finished; remove it). This mirrors the Unity coroutines
  * used by the original C# implementation, but here the caller drives them with song time.
  *
  * # Starting and overriding events
@@ -170,11 +162,13 @@ typedef struct BasicPointDefinition_f32 BasicPointDefinition_f32;
  * new event takes over a property that is still animating. Events on other tracks, or on
  * other properties of the same track, are unaffected.
  *
- * The new event is then evaluated once at the current song time. It is not queued if:
+ * The new event is not queued if:
  * - it has no point data, so the target property is cleared (`set_null`),
  * - it has zero duration or has already fully elapsed (repeats included), so the final value is applied,
- * - it is a single static point with no base provider, so that value is applied once,
- * - it already finished during that first evaluation.
+ * - it is a single static point with no base provider, so that value is applied once.
+ *
+ * Otherwise its first frame runs straight away, through the same step as every later poll,
+ * and it is queued unless that step already finished it.
  *
  * # Animating properties (`AnimateTrack`)
  * Each poll computes `elapsed / duration`, clamps it to `[0, 1]`, applies the easing,
@@ -198,11 +192,45 @@ typedef struct CoroutineManager CoroutineManager;
 typedef struct EventData EventData;
 
 /**
+ * A PathPropertiesMap holds a collection of PathProperties associated with a Track.
+ * Fast access to common path properties is provided via dedicated fields.
+ */
+typedef struct PathPropertiesMap PathPropertiesMap;
+
+/**
  * A structure to manage interpolation between two point definitions over time.
  */
 typedef struct PointDefinitionInterpolation PointDefinitionInterpolation;
 
 typedef struct QuaternionPointDefinition QuaternionPointDefinition;
+
+/**
+ * Evaluates track events at any song time, instead of stepping forward like [`super::coroutine_manager::CoroutineManager`].
+ *
+ * All events are registered up front. They are grouped into one timeline per
+ * `(track, property)` and sorted by start time. Starting an event overrides the previous
+ * one on the same property, so the state at song time `x` depends only on the **last event
+ * with `start <= x`**. A path property also needs the event before it, because that is the
+ * path it blends from. Nothing has to be replayed, so you can seek forwards or backwards.
+ *
+ * - [`Self::value_at`] and [`Self::path_at`] are read-only queries.
+ * - [`Self::apply`] writes the snapshot at `x` into a [`TracksHolder`]. Properties with no
+ *   active event at `x` are reset to `None`.
+ *
+ * The evaluation rules match `CoroutineManager`:
+ * - `AnimateTrack` repeats `repeat + 1` times and then holds the final value.
+ * - `AssignPathAnimation` blends from the previous path to the new one over the duration, then finishes.
+ * - Events with no point data clear the property.
+ *
+ * # Adding and removing events
+ * Events can be added and removed at any time, in any order. [`Self::add_event`] returns an
+ * [`EventId`] that [`Self::remove_event`] takes back. [`Self::remove_events_between`] removes every
+ * event of a track, on any property, that starts in a time range, and [`Self::clear`] removes everything.
+ * Removing an event makes the previous one on that property active again, once [`Self::apply`]
+ * runs again. A property whose events were all removed individually is reset to `None` by that
+ * `apply`, but [`Self::clear`] forgets the properties, so `apply` no longer touches them.
+ */
+typedef struct TimelineCoroutineManager TimelineCoroutineManager;
 
 /**
  * A Track represents a collection of properties and path properties associated with game objects.
@@ -289,21 +317,19 @@ typedef struct CEventData {
   const struct BasePointDefinition *point_data_ptr;
 } CEventData;
 
-typedef struct JsonArray {
-  const struct FFIJsonValue *elements;
-  uintptr_t length;
-} JsonArray;
-
-typedef union JsonValueData {
-  double number_value;
-  const char *string_value;
-  const struct JsonArray *array;
-} JsonValueData;
-
-typedef struct FFIJsonValue {
-  enum JsonValueType value_type;
-  union JsonValueData data;
-} FFIJsonValue;
+/**
+ * Events parsed by `event_data_from_json`.
+ *
+ * Each event is owned separately: free it with `event_data_dispose`.
+ * Free the array itself with `event_data_list_free`.
+ */
+typedef struct CEventDataList {
+  /**
+   * `len` owned event pointers, each usable with `timeline_add_event`.
+   */
+  struct EventData *const *events;
+  uintptr_t len;
+} CEventDataList;
 
 typedef struct BasicPointDefinition_f32 FloatPointDefinition;
 
@@ -345,6 +371,36 @@ typedef struct CValueProperty {
   struct CValueNullable value;
   struct CTimeUnit last_updated;
 } CValueProperty;
+
+/**
+ * Identifies an event added with `timeline_add_event`.
+ */
+typedef struct CEventId {
+  struct TrackKeyFFI track_key;
+  uint64_t id;
+} CEventId;
+
+/**
+ * The blend state of a path property at a song time. See `timeline_path_blend`.
+ */
+typedef struct CPathBlend {
+  /**
+   * Whether any event ever targets this path property. The other fields are only meaningful if true.
+   */
+  bool exists;
+  /**
+   * Whether a previous path is still being blended from.
+   */
+  bool has_prev_point;
+  /**
+   * Whether there is an active path. False before the first event or after a null event.
+   */
+  bool has_point;
+  /**
+   * Eased blend from the previous path to the active one.
+   */
+  float interpolate_time;
+} CPathBlend;
 
 typedef struct GameObject {
   const void *ptr;
@@ -431,7 +487,7 @@ typedef struct CPathPropertiesValues {
   struct Vec3Option scale;
   struct QuatOption local_rotation;
   struct Vec3Option local_position;
-  struct FloatOption definite_position;
+  struct Vec3Option definite_position;
   struct FloatOption dissolve;
   struct FloatOption dissolve_arrow;
   struct FloatOption cuttable;
@@ -453,6 +509,10 @@ struct BaseProviderContext *base_provider_context_create(void);
 
 /**
  * Destroy a `BaseProviderContext` previously returned by `base_provider_context_create`.
+ *
+ * # Safety
+ * - `ctx` must be null or a pointer returned by `base_provider_context_create` that has not been destroyed yet.
+ * - `ctx` must not be used after this call.
  */
 void base_provider_context_destroy(struct BaseProviderContext *ctx);
 
@@ -468,32 +528,69 @@ struct BaseFFIProviderValues *tracks_make_base_ffi_provider(const BaseFFIProvide
 
 /**
  * Set a base provider value by name. `value` is a `WrapBaseValue` (C layout) converted into `BaseValue`.
+ *
+ * # Safety
+ * - `ctx` must be null or a valid pointer to a `BaseProviderContext`.
+ * - `base` must be null or a valid, null-terminated C string.
  */
 void base_provider_context_set_value(struct BaseProviderContext *ctx,
                                      const char *base,
                                      struct WrapBaseValue value);
 
 /**
+ * Set `len` base provider values in one call: `names[i]` is set to `values[i]`.
+ * Entries with a null or non-UTF-8 name, or a value of type `Unknown` (unset), are skipped.
+ *
+ * Does nothing if `ctx`, `names` or `values` is null.
+ *
+ * # Safety
+ * - `ctx` must be null or a valid pointer to a `BaseProviderContext`.
+ * - `names` must point to `len` entries, each null or a valid, NUL-terminated C string.
+ * - `values` must point to `len` readable `WrapBaseValue`s.
+ */
+void base_provider_context_set_values(struct BaseProviderContext *ctx,
+                                      const char *const *names,
+                                      const struct WrapBaseValue *values,
+                                      uintptr_t len);
+
+/**
  * Get a base provider value by name as a `WrapBaseValue`.
  * The returned `WrapBaseValue` points into data owned by `ctx` (via slice pointer), callers must not free it.
+ *
+ * # Safety
+ * - `ctx` must be null or a valid pointer to a `BaseProviderContext`.
+ * - `base` must be null or a valid, null-terminated C string.
  */
 struct WrapBaseValue base_provider_context_get_value(const struct BaseProviderContext *ctx,
                                                      const char *base);
 
 /**
  * Get base provider values as a pointer+length pair. The returned `WrappedValues` borrows data from `ctx`.
+ *
+ * # Safety
+ * - `ctx` must be null or a valid pointer to a `BaseProviderContext`.
+ * - `base` must be null or a valid, null-terminated C string.
+ * - The returned pointer is only valid until `ctx` is next mutated or destroyed.
  */
 struct WrappedValues base_provider_context_get_values_array(const struct BaseProviderContext *ctx,
                                                             const char *base);
 
 /**
  * Get the type of the base provider value for `base` (Vec3/Quat/Vec4/Float)
+ *
+ * # Safety
+ * - `ctx` must be null or a valid pointer to a `BaseProviderContext`.
+ * - `base` must be null or a valid, null-terminated C string.
  */
 WrapBaseValueType base_provider_context_get_type(const struct BaseProviderContext *ctx,
                                                  const char *base);
 
 /**
  * Call `update_providers` on the `BaseProviderContext` with a delta time.
+ *
+ * # Safety
+ * - `ctx` must be null or a valid pointer to a `BaseProviderContext`.
+ * - No other reference to `ctx` may be in use during the call.
  */
 void base_provider_context_update(struct BaseProviderContext *ctx, float delta);
 
@@ -578,59 +675,119 @@ struct EventData *event_data_to_rust(const struct CEventData *c_event_data);
 void event_data_dispose(struct EventData *event_data);
 
 /**
- * Create a JSON number value.
+ * Parse one V3 Heck event (`{"b": .., "t": "AnimateTrack" | "AssignPathAnimation", "d": {..}}`)
+ * from a NUL-terminated UTF-8 JSON document, without building `CEventData` on the caller side.
+ *
+ * The event may target several tracks and animate several properties, so one `EventData`
+ * is produced per (track, property) pair. Every referenced track must already be in `holder`,
+ * and every animated property must be registered on it (built-in properties always are).
+ *
+ * `named_point_defs_json` is the beatmap's `pointDefinitions` object
+ * (`{ "name": [[...], ...] }`); it resolves properties written as a name. May be null.
+ *
+ * On error returns an empty list (`events == NULL`, `len == 0`) and sets the last error
+ * (see `tracks_rs_take_last_error`).
  *
  * # Safety
- * - This function is FFI-safe and returns an owned `FFIJsonValue` by value.
+ * - `event_json` must be a valid NUL-terminated C string.
+ * - `named_point_defs_json` must be null or a valid NUL-terminated C string.
+ * - `holder` and `context` must be valid pointers.
  */
-struct FFIJsonValue tracks_create_json_number(double value);
+struct CEventDataList event_data_from_json(const char *event_json,
+                                           float bpm,
+                                           struct TracksHolder *holder,
+                                           struct BaseProviderContext *context,
+                                           const char *named_point_defs_json);
 
 /**
- * Create a JSON string value referencing a C string pointer.
+ * Free the array of a list returned by `event_data_from_json`.
+ * The events in it are not freed: dispose each with `event_data_dispose`.
  *
  * # Safety
- * - `value` must be a valid null-terminated C string pointer for the duration of use on the consumer side.
- * - The returned `FFIJsonValue` stores the pointer as-is; ownership of the string remains with the caller.
+ * - `list` must have been returned by `event_data_from_json` and not already freed.
  */
-struct FFIJsonValue tracks_create_json_string(const char *value);
+void event_data_list_free(struct CEventDataList list);
 
 /**
- * Create a JSON array value by allocating a `JsonArray` that wraps the elements pointer.
+ * Address of a counter that increases every time any thread records an error.
+ *
+ * Read it once and keep the pointer: it is valid for the life of the library.
+ * A thread that remembers the value it last saw only needs
+ * [`tracks_rs_take_last_error`] when the counter has changed. The counter is
+ * shared by all threads, so a change may come from another thread, in which
+ * case `tracks_rs_take_last_error` returns null.
  *
  * # Safety
- * - `elements` must point to an array of `FFIJsonValue` of length `length` and remain valid until the caller frees the `FFIJsonValue`.
- * - The caller is responsible for calling `tracks_free_json_value` to free the leaked `JsonArray`.
+ * - This function is FFI-safe and does not unwind. Read the counter atomically
+ *   (for example with a volatile 32-bit load).
  */
-struct FFIJsonValue tracks_create_json_array(const struct FFIJsonValue *elements,
-                                             uintptr_t length);
+const uint32_t *tracks_rs_error_generation(void);
 
 /**
- * Free an `FFIJsonValue` previously produced that may contain heap allocations.
+ * Take the last error message for the current thread.
+ *
+ * Returns a newly allocated, NUL-terminated string owned by the caller, or a
+ * null pointer when no error is pending. Free the result with
+ * [`tracks_rs_free_string`].
  *
  * # Safety
- * - `json_value` must point to an `FFIJsonValue` produced by the corresponding create functions and not already freed.
- * - This implementation only frees the top-level `JsonArray` if present; nested structures are not recursively freed.
+ * - This function is FFI-safe and does not unwind.
  */
-void tracks_free_json_value(struct FFIJsonValue *json_value);
+char *tracks_rs_take_last_error(void);
 
 /**
- * BASE POINT DEFINITION
+ * Borrow the last error message for the current thread without clearing it.
+ *
+ * The returned pointer is owned by the library and remains valid until the
+ * error slot is mutated or the thread exits. Prefer
+ * [`tracks_rs_take_last_error`] when the caller needs to keep the string.
  *
  * # Safety
- * - `json` must be a valid pointer to an `FFIJsonValue` or null if not used by the specific constructor.
- * - `context` must be a valid, non-null pointer to a live `BaseProviderContext` for the duration of this call.
- * - The returned pointer is owned by the caller and must be freed by calling `base_point_definition_free`.
- * - This function may panic on invalid input; unwinding across the FFI boundary is undefined behaviour.
+ * - This function is FFI-safe and does not unwind.
  */
-struct BasePointDefinition *tracks_make_base_point_definition(const struct FFIJsonValue *json,
-                                                              WrapBaseValueType ty,
-                                                              struct BaseProviderContext *context);
+const char *tracks_rs_last_error_message(void);
+
+/**
+ * Clear the last error message for the current thread.
+ *
+ * # Safety
+ * - This function is FFI-safe and does not unwind.
+ */
+void tracks_rs_clear_last_error(void);
+
+/**
+ * Free a string previously returned by [`tracks_rs_take_last_error`].
+ *
+ * # Safety
+ * - `value` must be null or a pointer returned by [`tracks_rs_take_last_error`]
+ *   that has not already been freed.
+ */
+void tracks_rs_free_string(char *value);
+
+/**
+ * Version of the native library, as a static NUL-terminated string.
+ *
+ * # Safety
+ * - The returned pointer is static and must not be freed.
+ */
+const char *tracks_rs_version(void);
+
+/**
+ * Parse a base point definition from a NUL-terminated UTF-8 JSON document.
+ *
+ * # Safety
+ * - `json` must be a valid, NUL-terminated UTF-8 C string.
+ * - `context` must be a valid pointer to a `BaseProviderContext`.
+ */
+struct BasePointDefinition *tracks_make_base_point_definition_from_json(const char *json,
+                                                                        WrapBaseValueType ty,
+                                                                        struct BaseProviderContext *context);
 
 /**
  * BASE POINT DEFINITION FREE
  *
  * # Safety
- * - `point_definition` must be a pointer previously returned by `tracks_make_base_point_definition`.
+ * - `point_definition` must be a pointer previously returned by `tracks_make_base_point_definition_from_json`.
  * - After calling this function the pointer is invalid and must not be used again.
  * - Passing a null pointer is allowed and is a no-op.
  */
@@ -654,7 +811,7 @@ struct WrapBaseValue tracks_interpolate_base_point_definition(const struct BaseP
 /**
  * Return number of points in the point definition.
  *
- * Safety:
+ * # Safety
  * - `point_definition` must be a valid, non-null pointer to a `BasePointDefinition`.
  */
 uintptr_t tracks_base_point_definition_count(const struct BasePointDefinition *point_definition);
@@ -662,30 +819,29 @@ uintptr_t tracks_base_point_definition_count(const struct BasePointDefinition *p
 /**
  * Check whether the point definition references a base provider.
  *
- * Safety:
+ * # Safety
  * - `point_definition` must be a valid, non-null pointer to a `BasePointDefinition`.
  */
 bool tracks_base_point_definition_has_base_provider(const struct BasePointDefinition *point_definition);
 
 /**
  * Get the `WrapBaseValueType` of the point definition.
- * Safety:
+ * # Safety
  * - `point_definition` must be a valid, non-null pointer to a `BasePointDefinition`.
  */
 WrapBaseValueType tracks_base_point_definition_get_type(const struct BasePointDefinition *point_definition);
 
 /**
- * FLOAT POINT DEFINITION
+ * Parse a float point definition from a NUL-terminated UTF-8 JSON document.
  *
  * # Safety
- * - `json` may be null; if non-null it must point to a valid `FFIJsonValue`.
+ * - `json` must be a valid, NUL-terminated UTF-8 C string.
  * - `context` must be a valid pointer to a `BaseProviderContext`.
  */
-const FloatPointDefinition *tracks_make_float_point_definition(const struct FFIJsonValue *json,
-                                                               struct BaseProviderContext *context);
+const FloatPointDefinition *tracks_make_float_point_definition_from_json(const char *json,
+                                                                         struct BaseProviderContext *context);
 
 /**
- * Interpolate a float point definition at `time`.
  *
  * # Safety
  * - `point_definition` must be a valid pointer to a `FloatPointDefinition`.
@@ -723,14 +879,23 @@ void tracks_interpolate_float_batch(const FloatPointDefinition *point_definition
                                     const struct BaseProviderContext *context);
 
 /**
- * QUATERNION POINT DEFINITION
+ * Frees a point definition returned by the matching constructor.
  *
  * # Safety
- * - `json` may be null; if non-null it must point to a valid `FFIJsonValue`.
+ * - `point_definition` must be null or a pointer returned by the matching
+ *   `tracks_make_*_point_definition` function and not already freed.
+ */
+void tracks_free_float_point_definition(FloatPointDefinition *point_definition);
+
+/**
+ * Parse a quaternion point definition from a NUL-terminated UTF-8 JSON document.
+ *
+ * # Safety
+ * - `json` must be a valid, NUL-terminated UTF-8 C string.
  * - `context` must be a valid pointer to a `BaseProviderContext`.
  */
-const struct QuaternionPointDefinition *tracks_make_quat_point_definition(const struct FFIJsonValue *json,
-                                                                          struct BaseProviderContext *context);
+const struct QuaternionPointDefinition *tracks_make_quat_point_definition_from_json(const char *json,
+                                                                                    struct BaseProviderContext *context);
 
 /**
  * Interpolate a Quaternion point definition at `time`.
@@ -771,17 +936,25 @@ void tracks_interpolate_quat_batch(const struct QuaternionPointDefinition *point
                                    const struct BaseProviderContext *context);
 
 /**
- * VECTOR3 POINT DEFINITION
+ * Frees a point definition returned by the matching constructor.
  *
  * # Safety
- * - `json` may be null; if non-null it must point to a valid `FFIJsonValue`.
- * - `context` must be a valid pointer to a `BaseProviderContext`.
+ * - `point_definition` must be null or a pointer returned by the matching
+ *   `tracks_make_*_point_definition` function and not already freed.
  */
-const struct Vector3PointDefinition *tracks_make_vector3_point_definition(const struct FFIJsonValue *json,
-                                                                          struct BaseProviderContext *context);
+void tracks_free_quat_point_definition(struct QuaternionPointDefinition *point_definition);
 
 /**
- * Interpolate a Vector3 point definition at `time`.
+ * Parse a Vector3 point definition from a NUL-terminated UTF-8 JSON document.
+ *
+ * # Safety
+ * - `json` must be a valid, NUL-terminated UTF-8 C string.
+ * - `context` must be a valid pointer to a `BaseProviderContext`.
+ */
+const struct Vector3PointDefinition *tracks_make_vector3_point_definition_from_json(const char *json,
+                                                                                    struct BaseProviderContext *context);
+
+/**
  *
  * # Safety
  * - `point_definition` must be a valid pointer to a `Vector3PointDefinition`.
@@ -819,17 +992,25 @@ void tracks_interpolate_vector3_batch(const struct Vector3PointDefinition *point
                                       const struct BaseProviderContext *context);
 
 /**
- * VECTOR4 POINT DEFINITION
+ * Frees a point definition returned by the matching constructor.
  *
  * # Safety
- * - `json` may be null; if non-null it must point to a valid `FFIJsonValue`.
- * - `context` must be a valid pointer to a `BaseProviderContext`.
+ * - `point_definition` must be null or a pointer returned by the matching
+ *   `tracks_make_*_point_definition` function and not already freed.
  */
-const Vector4PointDefinition *tracks_make_vector4_point_definition(const struct FFIJsonValue *json,
-                                                                   struct BaseProviderContext *context);
+void tracks_free_vector3_point_definition(struct Vector3PointDefinition *point_definition);
 
 /**
- * Interpolate a Vector4 point definition at `time`.
+ * Parse a Vector4 point definition from a NUL-terminated UTF-8 JSON document.
+ *
+ * # Safety
+ * - `json` must be a valid, NUL-terminated UTF-8 C string.
+ * - `context` must be a valid pointer to a `BaseProviderContext`.
+ */
+const Vector4PointDefinition *tracks_make_vector4_point_definition_from_json(const char *json,
+                                                                             struct BaseProviderContext *context);
+
+/**
  *
  * # Safety
  * - `point_definition` must be a valid pointer to a `Vector4PointDefinition`.
@@ -866,10 +1047,40 @@ void tracks_interpolate_vector4_batch(const Vector4PointDefinition *point_defini
                                       uintptr_t len,
                                       const struct BaseProviderContext *context);
 
+/**
+ * Frees a point definition returned by the matching constructor.
+ *
+ * # Safety
+ * - `point_definition` must be null or a pointer returned by the matching
+ *   `tracks_make_*_point_definition` function and not already freed.
+ */
+void tracks_free_vector4_point_definition(Vector4PointDefinition *point_definition);
+
 PathProperty *path_property_create(void);
 
+/**
+ * Create a standalone path property with a known value type.
+ *
+ * The type must match the point definitions later assigned with
+ * `path_property_init`. Use this instead of [`path_property_create`] when the
+ * path is not owned by a track.
+ *
+ * # Safety
+ * - The returned pointer is owned by the caller and must be freed with
+ *   `path_property_free`.
+ */
+PathProperty *path_property_create_typed(WrapBaseValueType ty);
+
+/**
+ * # Safety
+ * - `ptr` must be null or a valid pointer to a `PathProperty`.
+ */
 void path_property_finish(PathProperty *ptr);
 
+/**
+ * # Safety
+ * - `ptr` must be null or a valid, null-terminated C string.
+ */
 PropertyNames string_to_property_name(const char *ptr);
 
 /**
@@ -951,6 +1162,124 @@ struct CValueProperty property_get_value(const struct ValueProperty *ptr);
 struct CTimeUnit property_get_last_updated(const struct ValueProperty *ptr);
 
 struct CTimeUnit get_time(void);
+
+/**
+ * Creates a new, empty `TimelineCoroutineManager` and returns a raw pointer to it.
+ * The caller is responsible for freeing the memory using `destroy_timeline_coroutine_manager`.
+ */
+struct TimelineCoroutineManager *create_timeline_coroutine_manager(void);
+
+/**
+ * Destroys a `TimelineCoroutineManager` instance, freeing its memory.
+ *
+ * # Safety
+ * - `manager` must be a pointer previously returned by `create_timeline_coroutine_manager` and not already freed.
+ * - Passing a null pointer is a no-op.
+ */
+void destroy_timeline_coroutine_manager(struct TimelineCoroutineManager *manager);
+
+/**
+ * Adds an event to the timeline and returns its id, to remove it with `timeline_remove_event`.
+ * Events can be added in any order, at any time.
+ * When two events on the same property start at the same time, the one added later wins.
+ * Returns an invalid id (null track key, `id == UINT64_MAX`) if a pointer is null.
+ *
+ * # Safety
+ * - `manager` must be a valid pointer to a `TimelineCoroutineManager`.
+ * - `event_data` must be a pointer returned by `event_data_to_rust`. The data is cloned, so the caller retains ownership.
+ */
+struct CEventId timeline_add_event(struct TimelineCoroutineManager *manager,
+                                   float bpm,
+                                   const struct EventData *event_data);
+
+/**
+ * Removes the event with `id`, as returned by `timeline_add_event`.
+ * Returns false if it was already removed or never existed.
+ *
+ * # Safety
+ * - `manager` must be a valid pointer to a `TimelineCoroutineManager`.
+ */
+bool timeline_remove_event(struct TimelineCoroutineManager *manager, struct CEventId id);
+
+/**
+ * Removes every event on every property of `track_key` that starts in `start_song_time..=end_song_time`.
+ * Returns how many events were removed.
+ *
+ * # Safety
+ * - `manager` must be a valid pointer to a `TimelineCoroutineManager`.
+ */
+uint32_t timeline_remove_events_between(struct TimelineCoroutineManager *manager,
+                                        struct TrackKeyFFI track_key,
+                                        float start_song_time,
+                                        float end_song_time);
+
+/**
+ * Removes every event. Properties stay as they are until something else writes them.
+ *
+ * # Safety
+ * - `manager` must be a valid pointer to a `TimelineCoroutineManager`.
+ */
+void timeline_clear(struct TimelineCoroutineManager *manager);
+
+/**
+ * Writes the state at `song_time` into every property that has events.
+ * Can be called with any time, in any order, so it can be used to seek backwards.
+ *
+ * # Safety
+ * - `manager` must be a valid pointer to a `TimelineCoroutineManager`.
+ * - `context` must be a valid pointer to a `BaseProviderContext`.
+ * - `tracks_holder` must be a valid pointer to a `TracksHolder` containing every track used by the events.
+ */
+void timeline_apply(const struct TimelineCoroutineManager *manager,
+                    float song_time,
+                    const struct BaseProviderContext *context,
+                    struct TracksHolder *tracks_holder);
+
+/**
+ * Value of an animated property at `song_time`, without writing to any track.
+ * Returns a value with `has_value == false` if no event is active, the active event has no
+ * point data, `property` is not an `AnimateTrack` event type, or a pointer is null.
+ *
+ * # Safety
+ * - `manager` must be a valid pointer to a `TimelineCoroutineManager`.
+ * - `property` must be a valid pointer to a `CEventType` with a valid property id (see `c_event_type_to_rust`).
+ * - `context` must be a valid pointer to a `BaseProviderContext`.
+ */
+struct CValueNullable timeline_value_at(const struct TimelineCoroutineManager *manager,
+                                        float song_time,
+                                        struct TrackKeyFFI track_key,
+                                        const struct CEventType *property,
+                                        const struct BaseProviderContext *context);
+
+/**
+ * Samples a path property at `song_time` (the state of the blend) at the object's lifetime `path_time`.
+ * Works the same as `path_property_interpolate`. Returns a value with `has_value == false` if there is
+ * no active path, `property` is not an `AssignPathAnimation` event type, or a pointer is null.
+ *
+ * # Safety
+ * - `manager` must be a valid pointer to a `TimelineCoroutineManager`.
+ * - `property` must be a valid pointer to a `CEventType` with a valid property id (see `c_event_type_to_rust`).
+ * - `context` must be a valid pointer to a `BaseProviderContext`.
+ */
+struct CValueNullable timeline_path_interpolate(const struct TimelineCoroutineManager *manager,
+                                                float song_time,
+                                                struct TrackKeyFFI track_key,
+                                                const struct CEventType *property,
+                                                float path_time,
+                                                const struct BaseProviderContext *context);
+
+/**
+ * Blend state of a path property at `song_time`. `exists` is false if no event ever targets
+ * the property, `property` is not an `AssignPathAnimation` event type, or a pointer is null.
+ *
+ * # Safety
+ * - `manager` must be a valid pointer to a `TimelineCoroutineManager`.
+ * - `property` must be a valid pointer to a `CEventType` with a valid property id (see `c_event_type_to_rust`).
+ */
+struct CPathBlend timeline_path_blend(const struct TimelineCoroutineManager *manager,
+                                      float song_time,
+                                      struct TrackKeyFFI track_key,
+                                      const struct CEventType *property);
 
 /**
  * Create a new `Track` and return a raw pointer to it.
@@ -1102,7 +1431,7 @@ PathProperty *track_get_path_property(struct Track *track, const char *id);
 /**
  * Return a `CPropertiesMap` with pointers into the track's registered properties.
  *
- * Safety:
+ * # Safety
  * - `track` must be a valid, non-null pointer to a `Track`.
  * - The returned pointers are valid only while the `Track` is alive and not mutated in a way that moves or removes the properties.
  * - Do not retain these pointers across calls that might mutate the track.
@@ -1112,7 +1441,7 @@ struct CPropertiesMap track_get_properties_map(struct Track *track);
 /**
  * Return a `CPathPropertiesMap` with pointers into the track's path properties.
  *
- * Safety:
+ * # Safety
  * - `track` must be a valid, non-null pointer to a `Track`.
  * - Returned pointers are valid only while the track's path properties remain in-place.
  */
@@ -1120,29 +1449,75 @@ struct CPathPropertiesMap track_get_path_properties_map(struct Track *track);
 
 /**
  * Return a `CPropertiesValues` with the current values of the track's properties.
- * Safety:
- * - `track` must be a valid, non-null pointer to a `Track
+ * # Safety
+ * - `track` must be a valid, non-null pointer to a `Track`.
  * - The returned struct contains copies of the current property values.
  */
 struct CPropertiesValues track_get_properties_values(struct Track *track);
 
 /**
+ * Copy the current property values of `len` tracks in one call: `out[i]` receives the
+ * values of `tracks[i]`, and a null entry yields empty values.
+ *
+ * Does nothing if `tracks` or `out` is null.
+ *
+ * # Safety
+ * - `tracks` must point to `len` entries, each null or a valid pointer to a `Track`.
+ * - `out` must point to `len` writable `CPropertiesValues`.
+ */
+void tracks_get_properties_values_batch(const struct Track *const *tracks,
+                                        uintptr_t len,
+                                        struct CPropertiesValues *out);
+
+/**
  * Return a `CPathPropertiesValues` with the interpolated values of the track's path properties at the given time.
- * Safety:
+ * # Safety
  * - `track` must be a valid, non-null pointer to a `Track`.
  * - `ctx` must be a valid, non-null pointer to a `BaseProviderContext`.
  *
  * - The returned struct contains copies of the interpolated property values.
- *
  */
 struct CPathPropertiesValues track_get_path_properties_values(struct Track *track,
                                                               float time,
                                                               const struct BaseProviderContext *ctx);
 
 /**
+ * Interpolate a track's path properties at `len` times in one call, for example
+ * once per object on the track: `out[i]` receives the values at `times[i]`.
+ *
+ * Does nothing if any pointer is null.
+ *
+ * # Safety
+ * - `track` must be a valid pointer to a `Track`, and `ctx` to a `BaseProviderContext`.
+ * - `times` must point to `len` readable floats, and `out` to `len` writable `CPathPropertiesValues`.
+ */
+void track_get_path_properties_values_batch(const struct Track *track,
+                                            const float *times,
+                                            uintptr_t len,
+                                            const struct BaseProviderContext *ctx,
+                                            struct CPathPropertiesValues *out);
+
+/**
+ * Interpolate standalone path-property maps (objects' own `animation`) in one call:
+ * `out[i]` receives the values of `maps[i]` at `times[i]`, and a null map yields empty values.
+ *
+ * Does nothing if any array pointer or `ctx` is null.
+ *
+ * # Safety
+ * - `maps` must point to `len` entries, each null or a valid pointer to a `PathPropertiesMap`.
+ * - `ctx` must be a valid pointer to a `BaseProviderContext`.
+ * - `times` must point to `len` readable floats, and `out` to `len` writable `CPathPropertiesValues`.
+ */
+void path_properties_maps_get_values_batch(const struct PathPropertiesMap *const *maps,
+                                           const float *times,
+                                           uintptr_t len,
+                                           const struct BaseProviderContext *ctx,
+                                           struct CPathPropertiesValues *out);
+
+/**
  * Register a C callback to be invoked when a game object is added/removed.
  *
- * Safety:
+ * # Safety
  * - `track` must be a valid pointer to a `Track`.
  * - `callback` and `user_data` must remain valid for as long as the callback may be invoked.
  * - The returned pointer is an opaque handle to the stored Rust closure; it must be removed with `track_remove_game_object_callback`.
@@ -1157,7 +1532,7 @@ void (**track_register_game_object_callback(struct Track *track,
 /**
  * Remove a previously registered game object callback.
  *
- * Safety:
+ * # Safety
  * - `track` must be a valid pointer to a `Track`.
  * - `callback` must be a pointer previously returned by `track_register_game_object_callback`.
  * - After calling this function the `callback` pointer must not be used again.
@@ -1166,45 +1541,142 @@ void track_remove_game_object_callback(struct Track *track, void (**callback)(st
                                                                               bool));
 
 /**
+ * Parse a map of path properties (e.g. an object's `animation` field,
+ * `{"offsetPosition": [[...]], "dissolve": "NamedDef", ...}`) from a NUL-terminated UTF-8
+ * JSON document. `null` values and empty arrays are skipped.
+ *
+ * Built-in properties get their value type from the defaults. Any other (custom) property
+ * must be listed in `custom_names` / `custom_types` (parallel arrays of `custom_len` entries);
+ * an unlisted custom property is an error.
+ *
+ * `named_point_defs_json` is the beatmap's `pointDefinitions` object
+ * (`{ "name": [[...], ...] }`); it resolves properties written as a name. May be null.
+ *
+ * Returns an owned map to free with `path_properties_map_free`, or null on error with the
+ * last error set (see `tracks_rs_take_last_error`).
+ *
+ * # Safety
+ * - `json` must be a valid NUL-terminated C string.
+ * - `custom_names` must point to `custom_len` valid NUL-terminated C strings and
+ *   `custom_types` to `custom_len` values; both may be null when `custom_len == 0`.
+ * - `named_point_defs_json` must be null or a valid NUL-terminated C string.
+ * - `context` must be a valid pointer to a `BaseProviderContext`.
+ */
+struct PathPropertiesMap *path_properties_map_from_json(const char *json,
+                                                        const char *const *custom_names,
+                                                        const WrapBaseValueType *custom_types,
+                                                        uintptr_t custom_len,
+                                                        struct BaseProviderContext *context,
+                                                        const char *named_point_defs_json);
+
+/**
+ * Free a map returned by `path_properties_map_from_json`. Null is a no-op.
+ *
+ * # Safety
+ * - `map` must be null or a pointer returned by `path_properties_map_from_json` and not already freed.
+ * - Property pointers obtained from it must not be used afterwards.
+ */
+void path_properties_map_free(struct PathPropertiesMap *map);
+
+/**
+ * Return a `CPathPropertiesMap` with pointers into `map`'s built-in path properties.
+ *
+ * # Safety
+ * - `map` must be a valid pointer to a `PathPropertiesMap`.
+ * - Returned pointers are valid only until `map` is freed.
+ */
+struct CPathPropertiesMap path_properties_map_get_builtins(struct PathPropertiesMap *map);
+
+/**
+ * Get a mutable pointer to a built-in path property of `map` by `PropertyNames`.
+ * Returns null if `id` is not a path property.
+ *
+ * # Safety
+ * - `map` must be a valid pointer to a `PathPropertiesMap`.
+ * - The returned pointer is valid only until `map` is freed.
+ */
+PathProperty *path_properties_map_get_by_name(struct PathPropertiesMap *map, PropertyNames id);
+
+/**
+ * Get a mutable pointer to a path property of `map` by id (built-in or custom).
+ * Returns null if `map` has no such property.
+ *
+ * # Safety
+ * - `map` must be a valid pointer to a `PathPropertiesMap`.
+ * - `id` must be a valid NUL-terminated C string.
+ * - The returned pointer is valid only until `map` is freed.
+ */
+PathProperty *path_properties_map_get(struct PathPropertiesMap *map, const char *id);
+
+/**
  * Create a new `TracksHolder` and return a raw pointer to it.
  */
 struct TracksHolder *tracks_holder_create(void);
 
 /**
  * Destroy a `TracksHolder` previously returned by `tracks_holder_create`.
+ *
+ * # Safety
+ * - `holder` must be null or a pointer returned by `tracks_holder_create` that has not been destroyed yet.
+ * - `holder` and any track pointers obtained from it must not be used after this call.
  */
 void tracks_holder_destroy(struct TracksHolder *holder);
 
 /**
  * Add a `Track` to the holder. Takes ownership of the `Track` pointer passed in.
  * Returns a `TrackKeyFFI` identifying the inserted track, or null-equivalent on error.
+ *
+ * # Safety
+ * - `holder` must be null or a valid pointer to a `TracksHolder`.
+ * - `track` must be null or a pointer returned by `track_create_named` (or `track_create`); ownership moves to the holder, so it must not be used or freed afterwards.
  */
-struct TrackKeyFFI tracks_holder_add_track(struct TracksHolder *holder, struct Track *track);
+struct TrackKeyFFI tracks_holder_add_track(struct TracksHolder *holder,
+                                           struct Track *track);
 
 /**
  * Get an immutable pointer to a `Track` by `TrackKeyFFI`.
+ *
+ * # Safety
+ * - `holder` must be null or a valid pointer to a `TracksHolder`.
+ * - The returned pointer is only valid until the holder is next mutated or destroyed.
  */
 const struct Track *tracks_holder_get_track(const struct TracksHolder *holder,
                                             struct TrackKeyFFI key);
 
 /**
  * Get a mutable pointer to a `Track` by `TrackKeyFFI`.
+ *
+ * # Safety
+ * - `holder` must be null or a valid pointer to a `TracksHolder`.
+ * - The returned pointer is only valid until the holder is next mutated or destroyed.
  */
 struct Track *tracks_holder_get_track_mut(struct TracksHolder *holder, struct TrackKeyFFI key);
 
 /**
  * Look up a track by name and return a pointer to it (const).
+ *
+ * # Safety
+ * - `holder` must be null or a valid pointer to a `TracksHolder`.
+ * - `name` must be null or a valid, null-terminated C string.
+ * - The returned pointer is only valid until the holder is next mutated or destroyed.
  */
 const struct Track *tracks_holder_get_track_by_name(const struct TracksHolder *holder,
                                                     const char *name);
 
 /**
  * Get the `TrackKeyFFI` for a track with the given name, or null-equivalent if not found.
+ *
+ * # Safety
+ * - `holder` must be null or a valid pointer to a `TracksHolder`.
+ * - `name` must be null or a valid, null-terminated C string.
  */
 struct TrackKeyFFI tracks_holder_get_track_key(struct TracksHolder *holder, const char *name);
 
 /**
  * Return number of tracks in the holder.
+ *
+ * # Safety
+ * - `holder` must be null or a valid pointer to a `TracksHolder`.
  */
 uintptr_t tracks_holder_count(const struct TracksHolder *holder);
 

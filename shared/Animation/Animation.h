@@ -2,10 +2,13 @@
 #include "PointDefinition.h"
 #include "Easings.h"
 #include "Track.h"
-#include "PointDefinition.h"
+#include "../simd_util.hpp"
 
-#include <span>
+#include <functional>
 #include <optional>
+#include <ranges>
+#include <span>
+#include "../sv/small_vector.h"
 
 #define TRACKS_LIST_OPERATE_MULTIPLE(target, list, op)                                                                 \
   if (!list.empty()) {                                                                                                 \
@@ -25,6 +28,9 @@ struct BeatmapAssociatedData;
 
 namespace Animation {
 
+/// Per-track values. Most objects have very few tracks, so these stay on the stack.
+template <typename T> using TrackValues = sbo::small_vector<T, 4>;
+
 [[nodiscard]]
 static auto getCurrentTime() {
   return Tracks::ffi::get_time();
@@ -34,7 +40,7 @@ static auto getCurrentTime() {
  * @brief Parse point definition from custom data. 3 possible cases:
  * 1. Point definition is a string, look up in beatmap associated data
  * 2. Point definition is an object/array, create new point definition from it
- * 3. Point definition is null/invalid, return null point definition
+ * 3. Point definition is null/invalid, return nullopt
  *
  * Point definition is then cached in beatmap associated data
  *
@@ -43,143 +49,152 @@ static auto getCurrentTime() {
  * "pointDef"}`
  * @param customDataKey the key to look for in customData
  * @param type The type of the point definition e.g float, vec3, quat or vec4
- * @return PointDefinitionW
+ * @return the point definition, or nullopt if absent or invalid
  */
-PointDefinitionW ParsePointData(TracksAD::BeatmapAssociatedData& beatmapAD, rapidjson::Value const& customData,
-                                std::string_view customDataKey, Tracks::ffi::WrapBaseValueType type);
+std::optional<PointDefinitionW> ParsePointData(TracksAD::BeatmapAssociatedData& beatmapAD,
+                                               rapidjson::Value const& customData, std::string_view customDataKey,
+                                               Tracks::ffi::WrapBaseValueType type);
 
 /**
  * @brief Parse point definition from custom data. 3 possible cases:
  * 1. Point definition is a string, look up in beatmap associated data
  * 2. Point definition is an object/array, create new point definition from it
- * 3. Point definition is null/invalid, return null point definition
+ * 3. Point definition is null/invalid, return nullopt
  *
  * Point definition is then cached in beatmap associated data
  *
  * @param beatmapAD The Beatmap context
  * @param value The object containing point data e.g. `[[0,0], [1,1]]` or `"pointDef"`
  * @param type The type of the point definition e.g float, vec3, quat or vec4
- * @return PointDefinitionW
+ * @return the point definition, or nullopt if absent or invalid
  */
-PointDefinitionW ParsePointData(TracksAD::BeatmapAssociatedData& beatmapAD, rapidjson::Value const& value,
-                                Tracks::ffi::WrapBaseValueType type);
+std::optional<PointDefinitionW> ParsePointData(TracksAD::BeatmapAssociatedData& beatmapAD,
+                                               rapidjson::Value const& value, Tracks::ffi::WrapBaseValueType type);
 
 #pragma region track_utils
 
-[[nodiscard]] static constexpr std::optional<NEVector::Vector3>
+[[nodiscard]] constexpr static std::optional<NEVector::Vector3>
 MirrorVectorNullable(std::optional<NEVector::Vector3> const& vector) {
-  if (!vector) {
-    return vector;
-  }
-
-  auto modifiedVector = *vector;
-  modifiedVector.x *= -1;
-
-  return modifiedVector;
+  if (!vector) return vector;
+  return NEVector::Vector3(-vector->x, vector->y, vector->z);
 }
 
 [[nodiscard]] constexpr static std::optional<NEVector::Quaternion>
 MirrorQuaternionNullable(std::optional<NEVector::Quaternion> const& quaternion) {
-  if (!quaternion) {
-    return quaternion;
-  }
-
-  auto modifiedVector = *quaternion;
-
-  return NEVector::Quaternion(modifiedVector.x, modifiedVector.y * -1, modifiedVector.z * -1, modifiedVector.w);
+  if (!quaternion) return quaternion;
+  return NEVector::Quaternion(quaternion->x, -quaternion->y, -quaternion->z, quaternion->w);
 }
 #pragma region property_utils
 
-// Conversion functions
+// Conversion functions, defaulting on type mismatch
 [[nodiscard]] constexpr static NEVector::Vector3 ToVector3(Tracks::ffi::WrapBaseValue const& val) {
-  if (val.ty != Tracks::ffi::WrapBaseValueType::Vec3) return {};
-  return { val.value.vec3.x, val.value.vec3.y, val.value.vec3.z };
+  return TracksAD::As<NEVector::Vector3>(val).value_or(NEVector::Vector3{});
 }
 
 [[nodiscard]] constexpr static NEVector::Vector4 ToVector4(Tracks::ffi::WrapBaseValue const& val) {
-  if (val.ty != Tracks::ffi::WrapBaseValueType::Vec4) return {};
-  return { val.value.vec4.x, val.value.vec4.y, val.value.vec4.z, val.value.vec4.w };
+  return TracksAD::As<NEVector::Vector4>(val).value_or(NEVector::Vector4{});
 }
 
 [[nodiscard]] constexpr static NEVector::Quaternion ToQuaternion(Tracks::ffi::WrapBaseValue const& val) {
-  if (val.ty != Tracks::ffi::WrapBaseValueType::Quat) return {};
-  return { val.value.quat.x, val.value.quat.y, val.value.quat.z, val.value.quat.w };
+  return TracksAD::As<NEVector::Quaternion>(val).value_or(NEVector::Quaternion{});
 }
 
 [[nodiscard]] constexpr static float ToFloat(Tracks::ffi::WrapBaseValue const& val) {
-  if (val.ty != Tracks::ffi::WrapBaseValueType::Float) return {};
-  return val.value.float_v;
+  return TracksAD::As<float>(val).value_or(0.0f);
+}
+
+/// Values of property `name` on each track that are set and were updated after `time`.
+template <typename T>
+[[nodiscard]] static TrackValues<T> getPropertiesAs(std::span<TrackW const> tracks, PropertyNames name,
+                                                    TimeUnit time) {
+  TrackValues<T> properties;
+  properties.reserve(tracks.size());
+  for (auto const& track : tracks) {
+    auto property = track.GetPropertyNamed(name);
+    if (!property) continue;
+    auto value = property->GetValue();
+    if (!value.value.has_value) continue;
+    if (TimeUnit(value.last_updated) <= time) continue;
+    if (auto converted = TracksAD::As<T>(value.value.value)) properties.push_back(*converted);
+  }
+  return properties;
+}
+
+/// Path property `name` of each track interpolated at `time`, skipping tracks without one.
+template <typename T>
+[[nodiscard]] static TrackValues<T> getPathPropertiesAs(std::span<TrackW const> tracks, PropertyNames name,
+                                                        float time) {
+  TrackValues<T> properties;
+  properties.reserve(tracks.size());
+  for (auto const& track : tracks) {
+    if (auto value = track.InterpolatePathProperty<T>(name, time)) properties.push_back(*value);
+  }
+  return properties;
 }
 
 // Base versions that return WrapBaseValue
 [[nodiscard]]
-constexpr static std::vector<Tracks::ffi::WrapBaseValue> getProperties(std::span<TrackW const> tracks,
-                                                                       PropertyNames name, TimeUnit time) {
-  std::vector<Tracks::ffi::WrapBaseValue> properties;
+static TrackValues<Tracks::ffi::WrapBaseValue> getProperties(std::span<TrackW const> tracks, PropertyNames name,
+                                                             TimeUnit time) {
+  TrackValues<Tracks::ffi::WrapBaseValue> properties;
   properties.reserve(tracks.size());
   for (auto const& track : tracks) {
     auto property = track.GetPropertyNamed(name);
-    auto value = property.GetValue();
+    if (!property) continue;
+    auto value = property->GetValue();
     if (TimeUnit(value.last_updated) <= time) continue;
     if (!value.value.has_value) continue;
     properties.push_back(value.value.value);
   }
-
   return properties;
 }
 
 [[nodiscard]]
-static std::vector<Tracks::ffi::WrapBaseValue> getPathProperties(std::span<TrackW const> tracks, PropertyNames name,
-                                                                 uint64_t time) {
-  std::vector<Tracks::ffi::WrapBaseValue> properties;
-
+static TrackValues<Tracks::ffi::WrapBaseValue> getPathProperties(std::span<TrackW const> tracks, PropertyNames name,
+                                                                 float time) {
+  TrackValues<Tracks::ffi::WrapBaseValue> properties;
   properties.reserve(tracks.size());
   for (auto const& track : tracks) {
     auto property = track.GetPathPropertyNamed(name);
-    auto value = property.Interpolate(time);
-    if (!value.has_value()) continue;
-    properties.push_back(*value);
+    if (!property) continue;
+    if (auto value = property->Interpolate(time)) properties.push_back(*value);
   }
-
   return properties;
 }
 
-// Macro to generate type-specific property getters
-#define GENERATE_PROPERTY_GETTERS(ReturnType, Suffix, Conversion)                                                      \
-  [[nodiscard]]                                                                                                        \
-  static std::vector<ReturnType> getProperties##Suffix(std::span<TrackW const> tracks, PropertyNames name,             \
-                                                       TimeUnit time) {                                                \
-    std::vector<ReturnType> properties;                                                                                \
-    properties.reserve(tracks.size());                                                                                 \
-    for (auto const& track : tracks) {                                                                                 \
-      auto property = track.GetPropertyNamed(name);                                                                    \
-      auto value = property.GetValue();                                                                                \
-      if (!value.value.has_value) continue;                                                                            \
-      if (TimeUnit(value.last_updated) <= time) continue;                                                              \
-      properties.push_back(Conversion(value.value.value));                                                             \
-    }                                                                                                                  \
-    return properties;                                                                                                 \
+#define GENERATE_PROPERTY_GETTERS(ReturnType, Suffix)                                                                  \
+  [[nodiscard]] static TrackValues<ReturnType> getProperties##Suffix(std::span<TrackW const> tracks,                   \
+                                                                     PropertyNames name, TimeUnit time) {              \
+    return getPropertiesAs<ReturnType>(tracks, name, time);                                                            \
   }                                                                                                                    \
-                                                                                                                       \
-  [[nodiscard]]                                                                                                        \
-  static std::vector<ReturnType> getPathProperties##Suffix(std::span<TrackW const> tracks, PropertyNames name,         \
-                                                           float time) {                                               \
-    std::vector<ReturnType> properties;                                                                                \
-    properties.reserve(tracks.size());                                                                                 \
-    for (auto const& track : tracks) {                                                                                 \
-      auto property = track.GetPathPropertyNamed(name);                                                                \
-      auto value = property.Interpolate(time);                                                                         \
-      if (!value.has_value()) continue;                                                                                \
-      properties.push_back(Conversion(*value));                                                                        \
-    }                                                                                                                  \
-    return properties;                                                                                                 \
+  [[nodiscard]] static TrackValues<ReturnType> getPathProperties##Suffix(std::span<TrackW const> tracks,               \
+                                                                         PropertyNames name, float time) {             \
+    return getPathPropertiesAs<ReturnType>(tracks, name, time);                                                        \
   }
 
-// Generate specialized versions for different types
-GENERATE_PROPERTY_GETTERS(NEVector::Vector3, Vec3, ToVector3)
-GENERATE_PROPERTY_GETTERS(NEVector::Vector4, Vec4, ToVector4)
-GENERATE_PROPERTY_GETTERS(NEVector::Quaternion, Quat, ToQuaternion)
-GENERATE_PROPERTY_GETTERS(float, Float, ToFloat)
+GENERATE_PROPERTY_GETTERS(NEVector::Vector3, Vec3)
+GENERATE_PROPERTY_GETTERS(NEVector::Vector4, Vec4)
+GENERATE_PROPERTY_GETTERS(NEVector::Quaternion, Quat)
+GENERATE_PROPERTY_GETTERS(float, Float)
+
+#undef GENERATE_PROPERTY_GETTERS
+
+/**
+ * @brief Folds `values[i].*member` with `op`, skipping empty ones. Nullopt if all are empty.
+ *
+ * Used with the batched `TrackW::GetPropertiesValuesW` / `GetPathPropertiesValuesW`, e.g.
+ * `Combine(values, &PropertiesValuesW::position, std::plus<>())`
+ */
+template <std::ranges::input_range Range, typename Values, typename T, typename Op>
+[[nodiscard]] constexpr std::optional<T> Combine(Range const& values, std::optional<T> Values::* member, Op op) {
+  std::optional<T> result;
+  for (auto const& value : values) {
+    auto const& field = value.*member;
+    if (!field) continue;
+    result = result ? op(*result, *field) : *field;
+  }
+  return result;
+}
 
 // Macro to generate addition functions for spans
 #define GENERATE_ADD_FUNCTIONS(Type, TypeName)                                                                         \
@@ -196,11 +211,11 @@ GENERATE_PROPERTY_GETTERS(float, Float, ToFloat)
 // Macro to generate multiplication functions for spans
 #define GENERATE_MUL_FUNCTIONS(Type, TypeName)                                                                         \
   [[nodiscard]]                                                                                                        \
-  constexpr static std::optional<Type> multiply##TypeName##s(std::span<Type const> values) {                           \
+  inline static std::optional<Type> multiply##TypeName##s(std::span<Type const> values) {                              \
     if (values.empty()) return std::nullopt;                                                                           \
     Type result = values[0];                                                                                           \
     for (size_t i = 1; i < values.size(); ++i) {                                                                       \
-      result = result * values[i];                                                                                     \
+      result = TracksAD::simd::Multiplies()(result, values[i]);                                                        \
     }                                                                                                                  \
     return result;                                                                                                     \
   }

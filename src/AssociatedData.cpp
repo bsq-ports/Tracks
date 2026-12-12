@@ -7,6 +7,8 @@
 #include "TLogger.h"
 #include "sv/small_vector.h"
 
+#include <span>
+
 using namespace TracksAD;
 
 namespace TracksAD {
@@ -35,133 +37,100 @@ inline bool IsStringProperties(std::string_view n) {
          n != REPEAT;
 }
 
+/// `name` must be NUL-terminated.
 PropertyId toPropertyId(std::string_view name) {
-  using namespace Tracks::ffi;
   auto propName = Tracks::ffi::string_to_property_name(name.data());
 
-  if (propName != PropertyNames::UnknownPropertyName) {
+  if (propName != Tracks::ffi::PropertyNames::UnknownPropertyName) {
     return propName;
   }
   return std::string(name);
 }
 
-constexpr static float getFloat(rapidjson::Value const& value) {
+/// The returned value borrows the string held by `propertyId`.
+Tracks::ffi::CEventType makeEventType(Tracks::ffi::CEventTypeEnum type, PropertyId const& propertyId) {
+  if (auto const* name = std::get_if<std::string>(&propertyId)) {
+    return {
+      .ty = type,
+      .property_id = { .property_str = name->c_str() },
+      .property_id_type = Tracks::ffi::CEventPropertyIdType::CString,
+    };
+  }
+
+  return {
+    .ty = type,
+    .property_id = { .property_name = std::get<Tracks::ffi::PropertyNames>(propertyId) },
+    .property_id_type = Tracks::ffi::CEventPropertyIdType::PropertyName,
+  };
+}
+
+float getFloat(rapidjson::Value const& value) {
   switch (value.GetType()) {
   case rapidjson::kStringType:
     return std::stof(value.GetString());
   case rapidjson::kNumberType:
     return value.GetFloat();
   default:
-    throw std::runtime_error(&"Not valid type in JSON doc "[value.GetType()]);
+    throw std::runtime_error(fmt::format("Expected a number or string, got JSON type {}", (int)value.GetType()));
   }
 }
 
-[[nodiscard]]
-sbo::small_vector<std::shared_ptr<EventDataW>, 1>
-makePathEvent(float eventTime, CustomEventAssociatedData const& eventAD, BeatmapAssociatedData& beatmapAD, TrackW track,
-              rapidjson::Value const& customData) {
-  sbo::small_vector<std::shared_ptr<EventDataW>, 1> events;
+std::optional<Tracks::ffi::WrapBaseValueType> getPropertyType(TrackW const& track, std::string_view name,
+                                                              bool isPath) {
+  if (isPath) {
+    if (auto property = track.GetPathProperty(name)) return property->GetType();
+  } else {
+    if (auto property = track.GetProperty(name)) return property->GetType();
+  }
+  return std::nullopt;
+}
+
+/// Builds one Rust event per (track, property) of the event.
+void makeEvent(Tracks::ffi::CEventTypeEnum eventType, float eventTime, CustomEventAssociatedData& eventAD,
+                BeatmapAssociatedData& beatmapAD, std::span<TrackW const> tracks,
+                rapidjson::Value const& customData) {
+  bool const isPath = eventType == Tracks::ffi::CEventTypeEnum::AssignPathAnimation;
 
   for (auto const& member : customData.GetObject()) {
-    char const* name = member.name.GetString();
-    if (IsStringProperties(name)) {
-      auto property = track.GetPathProperty(name);
-      if (!property) {
-        TLogger::Logger.warn("Could not find track path property with name {}", name);
-        continue;
-      }
-      auto type = property.GetType();
+    std::string_view name(member.name.GetString(), member.name.GetStringLength());
+    if (!IsStringProperties(name)) continue;
 
-      auto pointData = Animation::ParsePointData(beatmapAD, customData, name, type);
+    auto const propertyId = toPropertyId(name);
+    auto const cEventType = makeEventType(eventType, propertyId);
 
-      auto propertyId = toPropertyId(name);
-      auto propertyHandle = std::holds_alternative<std::string>(propertyId)
-                                                  ? Tracks::ffi::CEventPropertyId{
-                                                        .property_str = std::get<std::string>(propertyId).c_str(),
-                                                    }
-                                                  : Tracks::ffi::CEventPropertyId{
-                                                        .property_name = std::get<Tracks::ffi::PropertyNames>(propertyId),
-                                                    };
+    // 1. The value type belongs to the property, so resolve it and parse the point data once.
+    std::optional<Tracks::ffi::WrapBaseValueType> type;
+    for (auto const& track : tracks) {
+      type = getPropertyType(track, name, isPath);
+      if (type) break;
+    }
+    if (!type) {
+      TLogger::Logger.warn("Could not find track {}property with name {}", isPath ? "path " : "", name);
+      continue;
+    }
 
-      auto eventType = Tracks::ffi::CEventType{
-        .ty = Tracks::ffi::CEventTypeEnum::AssignPathAnimation,
-        .property_id = propertyHandle,
-        .property_id_type = std::holds_alternative<std::string>(propertyId)
-                                ? Tracks::ffi::CEventPropertyIdType::CString
-                                : Tracks::ffi::CEventPropertyIdType::PropertyName,
-      };
+    auto const pointData = Animation::ParsePointData(beatmapAD, member.value, *type);
 
+    // 2. Add the property's event to every track.
+    for (auto const& track : tracks) {
       Tracks::ffi::CEventData cEventData = {
         .raw_duration = eventAD.duration,
         .easing = eventAD.easing,
         .repeat = eventAD.repeat,
         .start_time = eventTime,
-        .event_type = eventType,
+        .event_type = cEventType,
         .track_key = track.track,
-        .point_data_ptr = pointData,
+        // null clears the property
+        .point_data_ptr = pointData ? pointData->get() : nullptr,
       };
-      auto eventData = Tracks::ffi::event_data_to_rust(&cEventData);
-      CRASH_UNLESS(eventData);
-      events.emplace_back(std::make_shared<EventDataW>(eventData));
+
+      try {
+        eventAD.rustEventData.emplace_back(std::make_shared<EventDataW>(cEventData));
+      } catch (std::exception const& e) {
+        TLogger::Logger.error("Skipping {} on track {}: {}", name, track.GetName(), e.what());
+      }
     }
   }
-
-  return events;
-}
-[[nodiscard]]
-sbo::small_vector<std::shared_ptr<EventDataW>, 1>
-makeAnimateEvent(float eventTime, CustomEventAssociatedData const& eventAD, BeatmapAssociatedData& beatmapAD,
-                 TrackW track, rapidjson::Value const& customData) {
-  sbo::small_vector<std::shared_ptr<EventDataW>, 1> events;
-  for (auto const& member : customData.GetObject()) {
-    char const* name = member.name.GetString();
-    if (!IsStringProperties(name)) {
-      continue;
-    }
-    auto property = track.GetProperty(name);
-    if (!property) {
-      TLogger::Logger.warn("Could not find track property with name {}", name);
-
-      continue;
-    }
-    auto type = property.GetType();
-
-    auto pointData = Animation::ParsePointData(beatmapAD, customData, name, type);
-
-    auto propertyId = toPropertyId(name);
-
-    auto propertyHandle = std::holds_alternative<std::string>(propertyId)
-                                                  ? Tracks::ffi::CEventPropertyId{
-                                                        .property_str = std::get<std::string>(propertyId).c_str(),
-                                                    }
-                                                  : Tracks::ffi::CEventPropertyId{
-                                                        .property_name = std::get<Tracks::ffi::PropertyNames>(propertyId),
-                                                    };
-
-    auto eventType = Tracks::ffi::CEventType{
-      .ty = Tracks::ffi::CEventTypeEnum::AnimateTrack,
-      .property_id = propertyHandle,
-      .property_id_type = std::holds_alternative<std::string>(propertyId)
-                              ? Tracks::ffi::CEventPropertyIdType::CString
-                              : Tracks::ffi::CEventPropertyIdType::PropertyName,
-    };
-
-    Tracks::ffi::CEventData cEventData = {
-      .raw_duration = eventAD.duration,
-      .easing = eventAD.easing,
-      .repeat = eventAD.repeat,
-      .start_time = eventTime,
-      .event_type = eventType,
-      .track_key = track.track,
-      .point_data_ptr = pointData,
-    };
-
-    auto eventData = Tracks::ffi::event_data_to_rust(&cEventData);
-    CRASH_UNLESS(eventData);
-    events.emplace_back(std::make_shared<EventDataW>(eventData));
-  }
-
-  return events;
 }
 
 void LoadTrackEvent(CustomJSONData::CustomEventData* customEventData, TracksAD::BeatmapAssociatedData& beatmapAD,
@@ -207,31 +176,18 @@ void LoadTrackEvent(CustomJSONData::CustomEventData* customEventData, TracksAD::
   auto durationIt =
       eventData.FindMember((v2 ? TracksAD::Constants::V2_DURATION : TracksAD::Constants::DURATION).data());
   auto easingIt = eventData.FindMember((v2 ? TracksAD::Constants::V2_EASING : TracksAD::Constants::EASING).data());
+
   auto repeatIt = eventData.FindMember(TracksAD::Constants::REPEAT.data());
 
   eventAD.duration = durationIt != eventData.MemberEnd() ? getFloat(durationIt->value) : 0;
   eventAD.repeat = eventAD.duration > 0 && repeatIt != eventData.MemberEnd() ? repeatIt->value.GetInt() : 0;
-  eventAD.easing =
-      easingIt != eventData.MemberEnd() ? FunctionFromStr(easingIt->value.GetString()) : Functions::EaseLinear;
+  eventAD.easing = easingIt != eventData.MemberEnd() && easingIt->value.IsString()
+                       ? FunctionFromStr(easingIt->value.GetString())
+                       : Functions::EaseLinear;
 
-  for (auto const& track : tracks) {
-    switch (eventAD.type) {
-    case EventType::animateTrack: {
-      for (auto const& e : makeAnimateEvent(customEventData->time, eventAD, beatmapAD, track, eventData)) {
-        eventAD.rustEventData.emplace_back(e);
-      }
-      break;
-    }
-    case EventType::assignPathAnimation: {
-      for (auto const& e : makePathEvent(customEventData->time, eventAD, beatmapAD, track, eventData)) {
-        eventAD.rustEventData.emplace_back(e);
-      }
-      break;
-    }
-    default:
-      break;
-    }
-  }
+  auto const cEventType = eventAD.type == EventType::animateTrack ? Tracks::ffi::CEventTypeEnum::AnimateTrack
+                                                                  : Tracks::ffi::CEventTypeEnum::AssignPathAnimation;
+  makeEvent(cEventType, customEventData->time, eventAD, beatmapAD, tracks, eventData);
 }
 
 void readBeatmapDataAD(CustomJSONData::CustomBeatmapData* beatmapData) {
