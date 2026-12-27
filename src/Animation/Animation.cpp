@@ -9,57 +9,49 @@ using namespace TracksAD;
 namespace Animation {
 
 /// Try to get point definition from beatmap associated data
-PointDefinitionW ParsePointData(BeatmapAssociatedData& beatmapAD, rapidjson::Value const& value,
-                                Tracks::ffi::WrapBaseValueType type) {
-  PointDefinitionW pointData = PointDefinitionW(nullptr);
-
+std::optional<PointDefinitionW> ParsePointData(BeatmapAssociatedData& beatmapAD, rapidjson::Value const& value,
+                                               Tracks::ffi::WrapBaseValueType type) {
   switch (value.GetType()) {
   case rapidjson::kNullType:
-    return pointData;
-    // refers to a PointDefinition that is associated by anme
+    return std::nullopt;
+    // refers to a PointDefinition that is associated by name
   case rapidjson::kStringType: {
-    auto id = value.GetString();
+    std::string_view id(value.GetString(), value.GetStringLength());
 
     // look for point def by id
-    auto keyPair = std::pair<std::string, Tracks::ffi::WrapBaseValueType>(std::string(id), type);
-    auto it = beatmapAD.pointDefinitions.find(keyPair);
+    auto it = beatmapAD.pointDefinitions.find(std::pair(std::string(id), type));
     if (it != beatmapAD.pointDefinitions.end()) {
       return it->second;
     }
 
     auto itr = beatmapAD.pointDefinitionsJSON.find(id);
     if (itr == beatmapAD.pointDefinitionsJSON.end()) {
-      TLogger::Logger.warn("Could not find point definition {}", value.GetString());
-      return pointData;
+      TLogger::Logger.warn("Could not find point definition {}", id);
+      return std::nullopt;
     }
 
-    // Create new point definition from JSON
-    TLogger::Logger.fmtLog<Paper::LogLevel::INF>("Using point definition {} {}", value.GetString(), (int)type);
-    auto baseProviderContext = beatmapAD.GetBaseProviderContext();
-    pointData = PointDefinitionW(*itr->second, type, baseProviderContext);
-    beatmapAD.AddPointDefinition(id, pointData);
-
-    break;
+    TLogger::Logger.fmtLog<Paper::LogLevel::INF>("Using point definition {} {}", id, (int)type);
+    auto pointData = PointDefinitionW::Parse(*itr->second, type, beatmapAD.GetBaseProviderContext());
+    if (pointData) beatmapAD.AddPointDefinition(id, *pointData);
+    return pointData;
   }
     // is a point object, parse
-  default:
-    auto baseProviderContext = beatmapAD.GetBaseProviderContext();
-    pointData = PointDefinitionW(value, type, baseProviderContext);
-    beatmapAD.AddPointDefinition(std::nullopt, pointData);
+  default: {
+    auto pointData = PointDefinitionW::Parse(value, type, beatmapAD.GetBaseProviderContext());
+    if (pointData) beatmapAD.AddPointDefinition(std::nullopt, *pointData);
+    return pointData;
   }
-
-  return pointData;
+  }
 }
 
-PointDefinitionW ParsePointData(BeatmapAssociatedData& beatmapAD, rapidjson::Value const& customData,
-                                std::string_view customDataKey, Tracks::ffi::WrapBaseValueType type) {
-  auto customDataItr = customData.FindMember(customDataKey.data());
+std::optional<PointDefinitionW> ParsePointData(BeatmapAssociatedData& beatmapAD, rapidjson::Value const& customData,
+                                               std::string_view customDataKey, Tracks::ffi::WrapBaseValueType type) {
+  auto customDataItr = customData.FindMember(rapidjson::StringRef(customDataKey.data(), customDataKey.size()));
   if (customDataItr == customData.MemberEnd()) {
-    return PointDefinitionW(nullptr);
+    return std::nullopt;
   }
-  rapidjson::Value const& pointString = customDataItr->value;
 
-  return ParsePointData(beatmapAD, pointString, type);
+  return ParsePointData(beatmapAD, customDataItr->value, type);
 }
 
 } // namespace Animation
