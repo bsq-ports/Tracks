@@ -39,6 +39,24 @@ MAKE_HOOK_MATCH(BeatmapObjectSpawnController_Start, &BeatmapObjectSpawnControlle
   BeatmapObjectSpawnController_Start(self);
 }
 
+namespace {
+std::weak_ptr<TracksHolderW> lastPollOwner;
+TimeUnit lastPollTime{};
+} // namespace
+
+void Events::ResetTrackPoll() {
+  lastPollOwner.reset();
+}
+
+TimeUnit Events::InitialTransformTime(std::span<TrackW const> tracks) {
+  auto owner = lastPollOwner.lock();
+  if (!owner || tracks.empty()) return {};
+  for (auto const& track : tracks) {
+    if (track.internal_tracks_context != owner) return {};
+  }
+  return lastPollTime;
+}
+
 void Events::UpdateCoroutines(BeatmapCallbacksController* callbackController) {
   auto songTime = callbackController->_songTime;
   auto customBeatmapData = il2cpp_utils::cast<CustomJSONData::CustomBeatmapData>(callbackController->_beatmapData);
@@ -49,6 +67,9 @@ void Events::UpdateCoroutines(BeatmapCallbacksController* callbackController) {
   auto baseManager = beatmapAD.GetBaseProviderContext();
   auto tracksHolder = beatmapAD.GetTracksHolder();
   baseManager->Update(UnityEngine::Time::get_deltaTime());
+  // Include writes from this poll when an object joins the track later in the frame.
+  lastPollOwner = tracksHolder;
+  lastPollTime = Animation::getCurrentTime();
   coroutine->PollCoroutines(songTime, *baseManager, *tracksHolder);
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 #include "Animation/PointDefinition.h"
 #include "Animation/Track.h"
+#include <span>
 
 namespace GlobalNamespace {
 class BeatmapCallbacksController;
@@ -10,6 +11,8 @@ namespace Events {
 
 void AddEventCallbacks();
 void UpdateCoroutines(GlobalNamespace::BeatmapCallbacksController* callbackController);
+void ResetTrackPoll();
+TimeUnit InitialTransformTime(std::span<TrackW const> tracks);
 
 struct AnimateTrackContext {
   PointDefinitionW points;
