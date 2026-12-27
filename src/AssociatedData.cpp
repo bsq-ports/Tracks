@@ -6,6 +6,7 @@
 #include "custom-json-data/shared/CustomBeatmapData.h"
 #include "TLogger.h"
 #include "sv/small_vector.h"
+#include <optional>
 
 using namespace TracksAD;
 
@@ -57,7 +58,7 @@ constexpr static float getFloat(rapidjson::Value const& value) {
 }
 
 [[nodiscard]]
-sbo::small_vector<std::shared_ptr<EventDataW>, 1>
+std::optional<sbo::small_vector<std::shared_ptr<EventDataW>, 1>>
 makePathEvent(float eventTime, CustomEventAssociatedData const& eventAD, BeatmapAssociatedData& beatmapAD, TrackW track,
               rapidjson::Value const& customData) {
   sbo::small_vector<std::shared_ptr<EventDataW>, 1> events;
@@ -73,6 +74,8 @@ makePathEvent(float eventTime, CustomEventAssociatedData const& eventAD, Beatmap
       auto type = property.GetType();
 
       auto pointData = Animation::ParsePointData(beatmapAD, customData, name, type);
+      // A null property resets it. A failed definition invalidates the event.
+      if (!pointData && !member.value.IsNull()) return std::nullopt;
 
       auto propertyId = toPropertyId(name);
       auto propertyHandle = std::holds_alternative<std::string>(propertyId)
@@ -109,7 +112,7 @@ makePathEvent(float eventTime, CustomEventAssociatedData const& eventAD, Beatmap
   return events;
 }
 [[nodiscard]]
-sbo::small_vector<std::shared_ptr<EventDataW>, 1>
+std::optional<sbo::small_vector<std::shared_ptr<EventDataW>, 1>>
 makeAnimateEvent(float eventTime, CustomEventAssociatedData const& eventAD, BeatmapAssociatedData& beatmapAD,
                  TrackW track, rapidjson::Value const& customData) {
   sbo::small_vector<std::shared_ptr<EventDataW>, 1> events;
@@ -127,6 +130,8 @@ makeAnimateEvent(float eventTime, CustomEventAssociatedData const& eventAD, Beat
     auto type = property.GetType();
 
     auto pointData = Animation::ParsePointData(beatmapAD, customData, name, type);
+    // A null property resets it. A failed definition invalidates the event.
+    if (!pointData && !member.value.IsNull()) return std::nullopt;
 
     auto propertyId = toPropertyId(name);
 
@@ -214,22 +219,18 @@ void LoadTrackEvent(CustomJSONData::CustomEventData* customEventData, TracksAD::
   eventAD.easing =
       easingIt != eventData.MemberEnd() ? FunctionFromStr(easingIt->value.GetString()) : Functions::EaseLinear;
 
+  auto makeEvent = type == EventType::animateTrack ? makeAnimateEvent : makePathEvent;
   for (auto const& track : tracks) {
-    switch (eventAD.type) {
-    case EventType::animateTrack: {
-      for (auto const& e : makeAnimateEvent(customEventData->time, eventAD, beatmapAD, track, eventData)) {
-        eventAD.rustEventData.emplace_back(e);
-      }
-      break;
+    auto events = makeEvent(customEventData->time, eventAD, beatmapAD, track, eventData);
+    if (!events) {
+      TLogger::Logger.warn("Skipping '{}' at {} s: invalid point definition", customEventData->type,
+                           customEventData->time);
+      eventAD.rustEventData.clear();
+      eventAD.type = EventType::unknown;
+      return;
     }
-    case EventType::assignPathAnimation: {
-      for (auto const& e : makePathEvent(customEventData->time, eventAD, beatmapAD, track, eventData)) {
-        eventAD.rustEventData.emplace_back(e);
-      }
-      break;
-    }
-    default:
-      break;
+    for (auto& event : *events) {
+      eventAD.rustEventData.emplace_back(std::move(event));
     }
   }
 }
