@@ -76,14 +76,12 @@ public:
    * @param customData The object map e.g `{"_color": [[0,0], [1,1]]}` or `{"_position": "foo"}`
    * @param customDataKey The key to use to look in map
    * @param type Type of point definition
-   * @return PointDefinitionW
+   * @return the point definition, or nullopt if absent or invalid
    */
   [[nodiscard]]
-  PointDefinitionW getPointDefinition(rapidjson::Value const& customData, std::string_view customDataKey,
-                                      Tracks::ffi::WrapBaseValueType type) {
-    auto pointData = Animation::ParsePointData(*this, customData, customDataKey, type);
-
-    return pointData;
+  std::optional<PointDefinitionW> getPointDefinition(rapidjson::Value const& customData, std::string_view customDataKey,
+                                                     Tracks::ffi::WrapBaseValueType type) {
+    return Animation::ParsePointData(*this, customData, customDataKey, type);
   }
 
   /**
@@ -93,17 +91,12 @@ public:
    * @param pointDefinition
    */
   void AddPointDefinition(std::optional<std::string_view> id, PointDefinitionW pointDefinition) {
-    if (!pointDefinition) {
-      return;
-    }
     if (!id) {
-      pointDefinitionAnonymous.emplace_back(pointDefinition);
+      pointDefinitionAnonymous.emplace_back(std::move(pointDefinition));
       return;
     }
 
-    auto type = pointDefinition.GetType();
-    auto pair = std::pair<std::string, Tracks::ffi::WrapBaseValueType>(std::string(*id), type);
-    pointDefinitions.emplace(pair, pointDefinition);
+    pointDefinitions.emplace(std::pair(std::string(*id), pointDefinition.GetType()), std::move(pointDefinition));
   }
 
   TrackW getTrack(Tracks::ffi::TrackKeyFFI const& trackKey) {
@@ -112,17 +105,10 @@ public:
 
   // get or create
   TrackW getTrack(std::string_view name) {
-    auto it = tracks_holder->GetTrackKey(name);
-    if (it) {
-      return getTrack(*it);
-    }
+    auto key = tracks_holder->GetTrackKey(name);
+    if (!key) key = tracks_holder->AddTrack(name);
 
-    auto freeTrack = Tracks::ffi::track_create_named(name.data());
-    auto trackKey = tracks_holder->AddTrack(freeTrack);
-
-    auto ownedTrack = getTrack(trackKey);
-
-    return ownedTrack;
+    return getTrack(*key);
   }
 
   std::shared_ptr<BaseProviderContextW> GetBaseProviderContext() const {

@@ -11,6 +11,7 @@
 
 namespace NEVector {
 
+// TODO: Move the NEON quaternion product from simd_util.hpp into Sombrero's FastQuaternion::operator*.
 using Vector2 = Sombrero::FastVector2;
 using Vector3 = Sombrero::FastVector3;
 using Quaternion = Sombrero::FastQuaternion;
