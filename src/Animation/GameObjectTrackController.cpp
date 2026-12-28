@@ -2,6 +2,7 @@
 #include "Animation/GameObjectTrackController.hpp"
 
 #include "Animation/Animation.h"
+#include "Animation/Events.h"
 #include "TLogger.h"
 
 
@@ -27,6 +28,7 @@ GameObjectTrackControllerData& GameObjectTrackController::getTrackControllerData
 }
 
 void GameObjectTrackController::ClearData() {
+  Events::ResetTrackPoll();
   CJDLogger::Logger.fmtLog<Paper::LogLevel::INF>("Clearing track game objects");
 }
 
@@ -38,7 +40,6 @@ void GameObjectTrackController::Awake() {
 
 void GameObjectTrackController::Start() {
   CJDLogger::Logger.fmtLog<Paper::LogLevel::INF>("Checking data {} v2 {}", fmt::ptr(data), data ? data->v2 : false);
-  lastCheckedTime = TimeUnit();
 
   // CRASH_UNLESS(data);
 }
@@ -215,6 +216,8 @@ GameObjectTrackController::HandleTrackData(UnityEngine::GameObject* gameObject, 
                                                  static_cast<std::string>(gameObject->get_name()));
   // cleaned up on OnDestroy
   trackController->data = new GameObjectTrackControllerData(track, v2);
+  // OnEnable already ran on active objects. Ignore values from older polls.
+  trackController->lastCheckedTime = trackController->origin ? Events::InitialTransformTime(track) : TimeUnit{};
 
   // not necessary 
   // for (auto t : track) {
