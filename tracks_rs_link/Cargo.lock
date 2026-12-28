@@ -638,7 +638,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 [[package]]
 name = "tracks_rs"
 version = "0.2.0"
-source = "git+https://github.com/bsq-ports/tracks-rs.git#edc529171b15aa968af6b0949ef6a6133ca0da7c"
+source = "git+https://github.com/bsq-ports/tracks-rs.git#c0c94055320b036a5cbe07f26cd1cd81749708c0"
 dependencies = [
  "ahash",
  "bs-mapping-data",

@@ -110,6 +110,13 @@ void makeEvent(Tracks::ffi::CEventTypeEnum eventType, float eventTime, CustomEve
     }
 
     auto const pointData = Animation::ParsePointData(beatmapAD, member.value, *type);
+    // An explicit null resets the property. A failed definition invalidates the whole event.
+    if (!pointData && !member.value.IsNull()) {
+      TLogger::Logger.warn("Skipping track event at {} s: invalid point definition for {}", eventTime, name);
+      eventAD.rustEventData.clear();
+      eventAD.type = EventType::unknown;
+      return;
+    }
 
     // 2. Add the property's event to every track.
     for (auto const& track : tracks) {
