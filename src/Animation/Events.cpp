@@ -45,11 +45,20 @@ void Events::UpdateCoroutines(BeatmapCallbacksController* callbackController) {
 
   auto& beatmapAD = getBeatmapAD(customBeatmapData->customData);
 
-  auto coroutine = beatmapAD.GetCoroutineManager();
+  auto coroutine = beatmapAD.GetCoroutineManager(EventType::assignPathAnimation);
   auto baseManager = beatmapAD.GetBaseProviderContext();
   auto tracksHolder = beatmapAD.GetTracksHolder();
   baseManager->Update(UnityEngine::Time::get_deltaTime());
   coroutine->PollCoroutines(songTime, *baseManager, *tracksHolder);
+}
+
+void Events::UpdateAnimateTrackCoroutines(BeatmapCallbacksController* callbackController) {
+  auto customBeatmapData = il2cpp_utils::cast<CustomJSONData::CustomBeatmapData>(callbackController->_beatmapData);
+  auto& beatmapAD = getBeatmapAD(customBeatmapData->customData);
+  auto coroutine = beatmapAD.GetCoroutineManager(EventType::animateTrack);
+  // Base providers retain their existing once-per-frame update in UpdateCoroutines.
+  coroutine->PollCoroutines(callbackController->_songTime, *beatmapAD.GetBaseProviderContext(),
+                            *beatmapAD.GetTracksHolder());
 }
 
 void CustomEventCallback(BeatmapCallbacksController* callbackController,
@@ -96,7 +105,9 @@ void CustomEventCallback(BeatmapCallbacksController* callbackController,
 
   auto bpm = TracksStatic::bpmController->currentBpm; // spawnController->get_currentBpm()
 
-  auto coroutineManager = beatmapAD.GetCoroutineManager();
+  // PC advances AnimateTrack at end of frame; AssignPathAnimation yields null.
+  // Starting an event still evaluates its first (or zero-duration final) value now.
+  auto coroutineManager = beatmapAD.GetCoroutineManager(eventAD.type);
   auto baseManager = beatmapAD.GetBaseProviderContext();
   auto tracksHolder = beatmapAD.GetTracksHolder();
 
